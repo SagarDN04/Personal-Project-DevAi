@@ -148,3 +148,4 @@ def test_cors_preflight(client: TestClient):
     )
     assert response.status_code == 200
     assert "access-control-allow-origin" in response.headers
+

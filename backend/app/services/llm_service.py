@@ -218,3 +218,4 @@ def get_llm_service() -> LLMService:
     if _service_instance is None:
         _service_instance = LLMService()
     return _service_instance
+

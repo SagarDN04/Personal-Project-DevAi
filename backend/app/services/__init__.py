@@ -9,6 +9,11 @@ from app.services.llm_service import (
     LLMConnectionError,
     get_llm_service,
 )
+from app.services.repository_service import (
+    RepositoryService,
+    RepositorySecurityError,
+    get_repository_service,
+)
 
 __all__ = [
     "LLMService",
@@ -18,4 +23,7 @@ __all__ = [
     "LLMRateLimitError",
     "LLMConnectionError",
     "get_llm_service",
+    "RepositoryService",
+    "RepositorySecurityError",
+    "get_repository_service",
 ]

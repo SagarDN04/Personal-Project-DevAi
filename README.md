@@ -84,19 +84,22 @@ DevPilot-AI/
 │   │   │   ├── __init__.py
 │   │   │   └── routes/
 │   │   │       ├── __init__.py
-│   │   │       └── ai_routes.py  # AI endpoints: POST /api/ai/chat
+│   │   │       ├── ai_routes.py         # AI endpoints: POST /api/ai/chat
+│   │   │       └── repository_routes.py # Ingestion endpoints: POST /api/repository/upload
 │   │   │
 │   │   ├── services/
 │   │   │   ├── __init__.py
-│   │   │   └── llm_service.py    # Reusable Groq LLM service & custom exception mapping
+│   │   │   ├── llm_service.py           # Reusable Groq LLM service & custom exception mapping
+│   │   │   └── repository_service.py    # Safe ZIP extraction, scanner, and Groq summarizer
 │   │   │
 │   │   ├── schemas/
 │   │   │   ├── __init__.py
-│   │   │   └── ai_schema.py      # Pydantic models for request/response validation
+│   │   │   ├── ai_schema.py             # Chat and Health Pydantic schemas
+│   │   │   └── repository_schema.py     # Repository analysis & structural schemas
 │   │   │
 │   │   └── core/
 │   │       ├── __init__.py
-│   │       └── config.py         # App settings, environment loader, API key masking
+│   │       └── config.py         # App settings, workspace paths, API key masking
 │   │
 │   ├── tests/
 │   │   ├── __init__.py
@@ -104,7 +107,8 @@ DevPilot-AI/
 │   │   ├── test_health.py        # Tests for /, /health, /docs, /openapi.json
 │   │   ├── test_ai_routes.py     # Tests for /api/ai/chat (validation, errors, CORS)
 │   │   ├── test_llm_service.py   # Unit tests for LLMService and credential safety
-│   │   └── test_live_groq.py     # Live Groq API integration test
+│   │   ├── test_live_groq.py     # Live Groq API integration test
+│   │   └── test_repository_routes.py # Tests for ZIP upload, Zip Slip defense, and scanner
 │   │
 │   ├── .env                      # Local secret environment variables (Git-ignored)
 │   ├── .env.example              # Sanitized environment template for reference
@@ -248,6 +252,8 @@ The server is now live at `http://127.0.0.1:8000`.
 | `GET` | `/docs` | Interactive Swagger UI documentation | `200 OK` |
 | `GET` | `/redoc` | Interactive ReDoc documentation | `200 OK` |
 | `POST` | `/api/ai/chat` | AI completion using Groq LLM | `200`, `401`, `422`, `429`, `502`, `503` |
+| `POST` | `/api/repository/upload` | Upload ZIP, extract safely, scan languages/frameworks, and summarize | `201`, `400`, `500` |
+| `GET` | `/api/repository/{id}` | Query cached repository structural analysis | `200`, `404`, `500` |
 
 ### Detailed Endpoint Specifications
 
@@ -313,6 +319,48 @@ The server is now live at `http://127.0.0.1:8000`.
     "detail": "Groq API key is not configured. Please set a valid GROQ_API_KEY in backend/.env"
   }
   ```
+
+#### 4. POST `/api/repository/upload`
+- **Description**: Ingests an existing software codebase as a ZIP archive, extracts it into an isolated workspace directory, guards against Zip Slip and Zip Bombs, scans code files for programming languages and frameworks, and generates a structured AI overview via Groq.
+- **Request Type**: `multipart/form-data`
+- **Form Field**: `file`: ZIP archive file (max 50 MB)
+- **Success Response (`201 Created`)**:
+  ```json
+  {
+    "repository_id": "37f1f7b7-253f-496d-ad4f-8ceb1b0bb34b",
+    "repository_name": "my-project",
+    "languages": ["TypeScript", "HTML", "CSS"],
+    "frameworks": ["React", "Vite"],
+    "important_files": [
+      "package.json",
+      "README.md",
+      "index.html",
+      "src/App.tsx",
+      "src/main.tsx"
+    ],
+    "file_count": 6,
+    "directory_count": 1,
+    "file_tree": "my-project/\n  ├── index.html\n  ├── package.json\n  └── src/\n      ├── App.tsx\n      └── main.tsx",
+    "summary": "DevPilot AI identified a React single-page frontend application created with Vite...",
+    "project_overview": {
+      "purpose": "Software engineering repository built with TypeScript, HTML, CSS.",
+      "technologies": ["React", "Vite", "TypeScript", "HTML", "CSS"],
+      "important_modules": ["package.json", "src/App.tsx", "src/main.tsx"],
+      "ai_generated": true
+    },
+    "status": "analysis_completed"
+  }
+  ```
+- **Security / Validation Rejections (`400 Bad Request`)**:
+  - Non-ZIP file provided (`Only .zip archives are permitted`).
+  - Path traversal attempt detected (`Malicious archive entry detected attempting path traversal`).
+  - Uncompressed size exceeds limit (`Uncompressed archive exceeds safety extraction limit`).
+  - Corrupt archive or empty archive.
+
+#### 5. GET `/api/repository/{repository_id}`
+- **Description**: Returns stored analysis metadata and structural file tree for a previously analyzed repository.
+- **Success Response (`200 OK`)**: Same schema as `/api/repository/upload`.
+- **Not Found (`404 Not Found`)**: If repository ID has not been analyzed or does not exist.
 
 ---
 
@@ -423,3 +471,4 @@ python -m pytest "DevPilot-AI/backend/tests" -v
 - **Day 6**: Testing & Code Review Agents (automated test authoring, style linting).
 - **Day 7**: Sandboxed Execution (Docker container execution & Git integration).
 - **Day 8**: Frontend Dashboard (React/Vite workspace interface).
+

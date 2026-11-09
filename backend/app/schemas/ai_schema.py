@@ -65,3 +65,4 @@ class HealthResponse(BaseModel):
     version: str = Field(..., description="Application version", examples=["0.1.0"])
     groq_configured: bool = Field(..., description="Whether Groq API key is configured", examples=[True])
     groq_model: str = Field(..., description="Active Groq model identifier", examples=["openai/gpt-oss-120b"])
+

@@ -38,3 +38,4 @@ def test_live_chat_endpoint(client: TestClient):
     assert "response" in data
     assert len(data["response"].strip()) > 10
     assert data["model"] == settings.GROQ_MODEL
+

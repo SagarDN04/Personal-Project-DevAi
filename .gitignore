@@ -56,13 +56,13 @@ dist/
 .next/
 out/
 
-# DevPilot Workspace artifacts (generated codebases)
-workspace/projects/*
-!workspace/projects/.gitkeep
-workspace/sandbox/*
-!workspace/sandbox/.gitkeep
+# DevPilot Workspace artifacts (uploaded & extracted codebases)
+workspace/*
+!workspace/README.md
+!workspace/.gitkeep
 
 # OS generated files
 .DS_Store
 Thumbs.db
 Desktop.ini
+

@@ -42,3 +42,4 @@ def test_openapi_json(client: TestClient):
     assert data["info"]["title"] == "DevPilot AI"
     assert "/api/ai/chat" in data["paths"]
     assert "/health" in data["paths"]
+

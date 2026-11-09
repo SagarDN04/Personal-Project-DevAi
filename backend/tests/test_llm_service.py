@@ -111,3 +111,4 @@ def test_llm_service_maps_connection_error():
     with pytest.raises(LLMConnectionError) as exc_info:
         service.generate_response("Hello")
     assert exc_info.value.status_code == 503
+

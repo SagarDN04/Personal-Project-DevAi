@@ -37,6 +37,41 @@ class Settings(BaseSettings):
     PORT: int = Field(default=8000, alias="PORT")
     LOG_LEVEL: str = Field(default="INFO", alias="LOG_LEVEL")
 
+    # Workspace and Upload Configuration
+    WORKSPACE_DIR: Path = Field(
+        default=BACKEND_DIR.parent / "workspace",
+        alias="WORKSPACE_DIR",
+    )
+    MAX_UPLOAD_SIZE_BYTES: int = Field(
+        default=50 * 1024 * 1024,  # 50 MB
+        alias="MAX_UPLOAD_SIZE_BYTES",
+    )
+    MAX_EXTRACTED_SIZE_BYTES: int = Field(
+        default=200 * 1024 * 1024,  # 200 MB
+        alias="MAX_EXTRACTED_SIZE_BYTES",
+    )
+    IGNORED_DIRS: List[str] = Field(
+        default=[
+            "node_modules",
+            ".git",
+            "venv",
+            ".venv",
+            "env",
+            "__pycache__",
+            ".idea",
+            ".vscode",
+            "dist",
+            "build",
+            ".next",
+            ".nuxt",
+            ".tox",
+            ".pytest_cache",
+            "coverage",
+            ".turbo",
+            ".cache",
+        ]
+    )
+
     # Groq API configuration
     GROQ_API_KEY: str = Field(default="", alias="GROQ_API_KEY")
     GROQ_MODEL: str = Field(default="openai/gpt-oss-120b", alias="GROQ_MODEL")
@@ -68,6 +103,12 @@ class Settings(BaseSettings):
             return origins or ["*"]
         return value
 
+    def get_repo_workspace(self, repo_id: str) -> Path:
+        """Return the isolated workspace folder path for a repository."""
+        workspace = Path(self.WORKSPACE_DIR) / repo_id
+        workspace.mkdir(parents=True, exist_ok=True)
+        return workspace
+
     @property
     def is_groq_configured(self) -> bool:
         """Check whether a non-empty Groq API key is configured."""
@@ -97,3 +138,4 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached application settings instance."""
     return Settings()
+

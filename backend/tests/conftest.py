@@ -42,3 +42,4 @@ def mock_llm_service() -> MagicMock:
         "DevPilot AI is an AI-powered autonomous software engineering platform."
     )
     return mock
+
