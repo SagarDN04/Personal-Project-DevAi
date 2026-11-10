@@ -51,6 +51,7 @@ class CodeGenerationAgent:
     ) -> None:
         self.settings = settings or get_settings()
         self.llm_service = llm_service or get_llm_service()
+        self.last_error: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Public interface
@@ -75,6 +76,7 @@ class CodeGenerationAgent:
         Returns:
             List of CodeChange objects (may be empty on graceful failure).
         """
+        self.last_error = None
         logger.info(
             "CodeGenerationAgent: generating changes for task %s ('%s').",
             task.task_id,
@@ -98,6 +100,8 @@ class CodeGenerationAgent:
                 max_tokens=4096,
             )
             changes = self._parse_llm_response(raw_response, task.task_id)
+            if not changes:
+                self.last_error = "LLM returned zero actionable changes."
             logger.info(
                 "CodeGenerationAgent: parsed %d change(s) for task %s.",
                 len(changes),
@@ -106,12 +110,14 @@ class CodeGenerationAgent:
             return changes
 
         except LLMServiceException as exc:
+            self.last_error = f"LLM service failure: {exc}"
             logger.error(
                 "CodeGenerationAgent: LLM error for task %s: %s", task.task_id, exc
             )
             return self._fallback_change(task, str(exc))
 
         except Exception as exc:
+            self.last_error = f"Generation error: {exc}"
             logger.exception(
                 "CodeGenerationAgent: unexpected error for task %s: %s",
                 task.task_id,

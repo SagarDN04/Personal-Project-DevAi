@@ -775,3 +775,205 @@ def test_task_id_not_in_plan_rejected(patch_validator):
     assert result.status == ValidationStatus.REJECTED
     assert "TASK-99" in result.rejection_reason
 
+
+# ===========================================================================
+# Production Hardening Checks
+# ===========================================================================
+
+def test_llm_failure_not_mistaken_for_success(mock_repo_workspace_for_execution):
+    """An empty change list after LLM failure reports FAILED, never COMPLETED."""
+    repo_id, _, approved_plan = mock_repo_workspace_for_execution
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.generate_response.side_effect = LLMServiceException("Groq rate limit exceeded", status_code=429)
+
+    mock_gen_agent = CodeGenerationAgent(llm_service=mock_llm)
+    executor = CodeExecutorAgent(code_gen_agent=mock_gen_agent)
+
+    developer_tasks = [t for t in approved_plan.tasks if t.assigned_agent == "Developer Agent"]
+    if not developer_tasks:
+        pytest.skip("No developer tasks in this plan.")
+
+    response = executor.execute_plan(
+        repository_id=repo_id,
+        plan_id=approved_plan.plan_id,
+        execution_request=ExecutionRequest(confirm_execution=True),
+    )
+
+    # Must be FAILED, definitely NOT COMPLETED
+    assert response.status == ExecutionStatus.FAILED
+    assert response.failed_tasks > 0
+    dev_results = [r for r in response.task_results if r.status != TaskExecutionStatus.SKIPPED]
+    assert any("Code generation failed" in (r.error_message or "") for r in dev_results)
+
+
+def test_partial_execution_preserves_rollback_flow(mock_repo_workspace_for_execution):
+    """When a task fails after earlier tasks succeed, status is PARTIALLY_COMPLETED and rollback works."""
+    repo_id, _, approved_plan = mock_repo_workspace_for_execution
+
+    # Setup 2 developer tasks
+    t1 = _make_planned_task(task_id="TASK-T1", target_files=["app/step1.py"])
+    t2 = _make_planned_task(task_id="TASK-T2", target_files=["app/step2.py"])
+    approved_plan.tasks = [t1, t2]
+    approved_plan.execution_order = [["TASK-T1"], ["TASK-T2"]]
+    # Re-save plan
+    supervisor = SupervisorAgent()
+    supervisor._save_plan(repo_id, approved_plan)
+
+    mock_llm = MagicMock(spec=LLMService)
+    calls = [0]
+    def side_effect(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            return json.dumps([{
+                "task_id": "TASK-T1",
+                "change_type": "CREATE",
+                "target_file": "app/step1.py",
+                "unified_diff": "",
+                "new_content": "# step 1 done\n",
+                "explanation": "t1",
+                "expected_result": "created",
+                "validation_notes": [],
+            }])
+        # Second task fails
+        raise LLMServiceException("Task 2 LLM failure")
+
+    mock_llm.generate_response.side_effect = side_effect
+    mock_gen_agent = CodeGenerationAgent(llm_service=mock_llm)
+    executor = CodeExecutorAgent(code_gen_agent=mock_gen_agent)
+
+    response = executor.execute_plan(
+        repository_id=repo_id,
+        plan_id=approved_plan.plan_id,
+        execution_request=ExecutionRequest(confirm_execution=True),
+    )
+
+    assert response.status == ExecutionStatus.PARTIALLY_COMPLETED
+    assert "app/step1.py" in response.files_created
+    assert response.completed_tasks == 1
+    assert response.failed_tasks == 1
+
+    # Verify rollback successfully removes the file created by the partial run
+    rollback_resp = executor.rollback_execution(repo_id, response.execution_id)
+    assert rollback_resp.rollback_status == "ROLLED_BACK"
+    assert "app/step1.py" in rollback_resp.files_removed
+
+
+def test_rollback_storage_and_manifest_protected_from_patches(patch_validator):
+    """Patches attempting to modify _rollback, manifest.json, or executions/ must be rejected."""
+    for forbidden in [
+        "_rollback/exec-1/manifest.json",
+        "_rollback/backup.py",
+        "manifest.json",
+        "execution_state.json",
+        ".execution.lock",
+        "executions/exec-2/file.py",
+    ]:
+        change = _make_code_change(target_file=forbidden)
+        result = patch_validator.validate(change)
+        assert result.status == ValidationStatus.REJECTED, f"Expected {forbidden} to be rejected!"
+
+
+def test_patch_header_mismatch_rejected(patch_validator, tmp_workspace):
+    """Unified diff whose header specifies a different target than declared target_file is rejected."""
+    # File exists in workspace
+    diff_targeting_different_file = (
+        "--- app/other_file.py\n"
+        "+++ app/other_file.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    change = _make_code_change(
+        change_type=ChangeType.MODIFY,
+        target_file="app/utils.py",  # declared is app/utils.py, but diff targets app/other_file.py
+        unified_diff=diff_targeting_different_file,
+        new_content=None,
+    )
+    result = patch_validator.validate(change)
+    assert result.status == ValidationStatus.REJECTED
+    assert "mismatch" in result.rejection_reason.lower()
+
+
+def test_concurrent_execution_blocked_by_lock(mock_repo_workspace_for_execution):
+    """Concurrent executions on the same repository workspace are rejected by the lock."""
+    repo_id, _, approved_plan = mock_repo_workspace_for_execution
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.generate_response.return_value = json.dumps([{
+        "task_id": approved_plan.tasks[0].task_id,
+        "change_type": "CREATE",
+        "target_file": "app/locked.py",
+        "unified_diff": "",
+        "new_content": "# locked\n",
+        "explanation": "ok",
+        "expected_result": "done",
+        "validation_notes": [],
+    }])
+
+    mock_gen = CodeGenerationAgent(llm_service=mock_llm)
+    executor = CodeExecutorAgent(code_gen_agent=mock_gen)
+
+    # Acquire repo lock artificially to simulate a concurrent execution running
+    with executor._lock_registry_mutex:
+        if repo_id not in executor._active_repo_locks:
+            import threading
+            executor._active_repo_locks[repo_id] = threading.Lock()
+        lock = executor._active_repo_locks[repo_id]
+
+    lock.acquire()
+    try:
+        # A second execution on the same repository must raise ExecutionError
+        with pytest.raises(ExecutionError, match="in progress"):
+            executor.execute_plan(
+                repository_id=repo_id,
+                plan_id=approved_plan.plan_id,
+                execution_request=ExecutionRequest(confirm_execution=True),
+            )
+    finally:
+        lock.release()
+
+
+def test_pre_write_symlink_and_hardlink_blocked(tmp_workspace):
+    """Immediate pre-write checks block writes to protected paths and symlinks."""
+    executor = CodeExecutorAgent()
+    rollback_mgr = RollbackManager(workspace_root=tmp_workspace, execution_id="exec-toctou")
+
+    # 1. Writing directly to _rollback is blocked
+    change_to_rollback = _make_code_change(target_file="_rollback/fake.txt")
+    with pytest.raises(ExecutionError, match="protected"):
+        executor._apply_change(
+            change=change_to_rollback,
+            exec_workspace=tmp_workspace,
+            rollback_mgr=rollback_mgr,
+            files_created=[],
+            files_modified=[],
+            files_deleted=[],
+        )
+
+    # 2. Hard links: if file has multiple links, modifying it is blocked
+    source_file = tmp_workspace / "app" / "multi_link.txt"
+    source_file.write_text("original content", encoding="utf-8")
+    hard_link = tmp_workspace / "app" / "hard_link.txt"
+    try:
+        import os
+        os.link(str(source_file), str(hard_link))
+        # Now source_file has st_nlink == 2
+        change_hardlink = _make_code_change(
+            change_type=ChangeType.CREATE,
+            target_file="app/multi_link.txt",
+            new_content="overwritten",
+        )
+        with pytest.raises(ExecutionError, match="Hard link detected"):
+            executor._apply_change(
+                change=change_hardlink,
+                exec_workspace=tmp_workspace,
+                rollback_mgr=rollback_mgr,
+                files_created=[],
+                files_modified=[],
+                files_deleted=[],
+            )
+    except (AttributeError, OSError, NotImplementedError):
+        pass  # os.link might not be permitted on some filesystems
+
+

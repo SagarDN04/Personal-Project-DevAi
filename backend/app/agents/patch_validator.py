@@ -48,6 +48,9 @@ PROTECTED_NAMES: Set[str] = {
     "id_ed25519",
     "id_ed25519.pub",
     ".git",
+    "manifest.json",
+    "execution_state.json",
+    ".execution.lock",
 }
 
 PROTECTED_EXTENSIONS: Set[str] = {
@@ -69,6 +72,9 @@ PROTECTED_DIRS: Set[str] = {
     "node_modules",
     ".venv",
     "venv",
+    "_rollback",
+    "executions",
+    "plans",
 }
 
 # Maximum unified diff size (bytes)
@@ -276,6 +282,13 @@ class PatchValidator:
             if not change.unified_diff.strip():
                 return "MODIFY change has an empty unified_diff — nothing to apply."
 
+            # Header verification: reject patches whose diff header targets a different file
+            header_mismatch = self._validate_diff_header_target(
+                change.unified_diff, change.target_file
+            )
+            if header_mismatch:
+                return header_mismatch
+
         elif change.change_type == ChangeType.DELETE:
             if not resolved.exists():
                 return (
@@ -291,6 +304,43 @@ class PatchValidator:
             if change.new_content is None:
                 return "CREATE change must provide new_content."
 
+        return None
+
+    @staticmethod
+    def _validate_diff_header_target(
+        diff_text: str, declared_target: str
+    ) -> Optional[str]:
+        """Verify that diff header lines (--- and +++) match the declared target file."""
+        norm_declared = declared_target.replace("\\", "/").strip().lstrip("/")
+
+        for line in diff_text.splitlines():
+            if line.startswith("--- ") or line.startswith("+++ "):
+                raw_path = line[4:].strip()
+                # Split off timestamp or extra attributes
+                if "\t" in raw_path:
+                    raw_path = raw_path.split("\t", 1)[0].strip()
+                elif " " in raw_path:
+                    raw_path = raw_path.split(" ", 1)[0].strip()
+
+                raw_path = raw_path.strip("\"'")
+                if raw_path in ("/dev/null", "dev/null"):
+                    continue
+
+                # Strip git a/ or b/ prefixes
+                if raw_path.startswith("a/") or raw_path.startswith("b/"):
+                    clean_path = raw_path[2:]
+                else:
+                    clean_path = raw_path
+
+                clean_path = clean_path.replace("\\", "/").strip().lstrip("/")
+
+                if clean_path and clean_path != norm_declared:
+                    # Allow matching if one is a suffix of the other (subpath match)
+                    if not (norm_declared.endswith(clean_path) or clean_path.endswith(norm_declared)):
+                        return (
+                            f"Patch header mismatch: diff header targets '{clean_path}' "
+                            f"but declared target_file is '{declared_target}'."
+                        )
         return None
 
     def _check_size_limits(self, change: CodeChange) -> Optional[str]:

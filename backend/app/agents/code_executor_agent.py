@@ -20,13 +20,14 @@ Security invariants enforced here:
 import json
 import logging
 import shutil
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from app.agents.code_generation_agent import CodeGenerationAgent, get_code_generation_agent
-from app.agents.patch_validator import PatchValidator
+from app.agents.patch_validator import PatchValidator, PROTECTED_DIRS, PROTECTED_NAMES
 from app.agents.rollback_manager import RollbackManager, RollbackError
 from app.agents.supervisor_agent import SupervisorAgent, get_supervisor_agent
 from app.core.config import Settings, get_settings
@@ -74,6 +75,8 @@ class CodeExecutorAgent:
         self.settings = settings or get_settings()
         self.supervisor = supervisor or get_supervisor_agent()
         self.code_gen_agent = code_gen_agent or get_code_generation_agent()
+        self._active_repo_locks: Dict[str, threading.Lock] = {}
+        self._lock_registry_mutex = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public interface
@@ -98,6 +101,34 @@ class CodeExecutorAgent:
         Raises:
             ExecutionError: If pre-conditions are not satisfied.
         """
+        # Concurrency guard: serialize executions per repository workspace
+        with self._lock_registry_mutex:
+            if repository_id not in self._active_repo_locks:
+                self._active_repo_locks[repository_id] = threading.Lock()
+            repo_lock = self._active_repo_locks[repository_id]
+
+        acquired = repo_lock.acquire(blocking=False)
+        if not acquired:
+            raise ExecutionError(
+                f"An execution is currently in progress for repository '{repository_id}'. "
+                "Concurrent executions on the same repository workspace are not permitted."
+            )
+
+        try:
+            return self._execute_plan_locked(
+                repository_id=repository_id,
+                plan_id=plan_id,
+                execution_request=execution_request,
+            )
+        finally:
+            repo_lock.release()
+
+    def _execute_plan_locked(
+        self,
+        repository_id: str,
+        plan_id: str,
+        execution_request: ExecutionRequest,
+    ) -> ExecutionResponse:
         # --- Pre-condition checks ---
         if not execution_request.confirm_execution:
             raise ExecutionError(
@@ -283,6 +314,27 @@ class CodeExecutorAgent:
         self, repository_id: str, execution_id: str
     ) -> RollbackResponse:
         """Roll back all changes applied by an execution run."""
+        with self._lock_registry_mutex:
+            if repository_id not in self._active_repo_locks:
+                self._active_repo_locks[repository_id] = threading.Lock()
+            repo_lock = self._active_repo_locks[repository_id]
+
+        acquired = repo_lock.acquire(blocking=False)
+        if not acquired:
+            raise ExecutionError(
+                f"An operation is currently in progress for repository '{repository_id}'. "
+                "Concurrent operations on the same repository workspace are not permitted."
+            )
+
+        try:
+            return self._rollback_execution_locked(repository_id, execution_id)
+        finally:
+            repo_lock.release()
+
+    def _rollback_execution_locked(
+        self, repository_id: str, execution_id: str
+    ) -> RollbackResponse:
+        """Internal locked implementation of rollback_execution."""
         response = self._load_execution_by_id(repository_id, execution_id)
 
         if response.status == ExecutionStatus.ROLLED_BACK:
@@ -374,11 +426,12 @@ class CodeExecutorAgent:
         )
 
         if not changes:
+            gen_err = getattr(self.code_gen_agent, "last_error", None) or "LLM generation returned no actionable changes."
             return TaskExecutionResult(
                 task_id=task.task_id,
                 task_title=task.title,
                 status=TaskExecutionStatus.FAILED,
-                error_message="Code generation produced no changes.",
+                error_message=f"Code generation failed: {gen_err}",
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc).isoformat(),
             )
@@ -456,13 +509,49 @@ class CodeExecutorAgent:
         files_deleted: List[str],
     ) -> None:
         """Apply a single validated CodeChange to the isolated workspace."""
+        # Immediate pre-write TOCTOU verification
+        resolved_ws = exec_workspace.resolve()
         target = (exec_workspace / change.target_file).resolve()
-        # Workspace containment is guaranteed by PatchValidator, but re-verify
-        ws_str = str(exec_workspace.resolve())
-        if not str(target).startswith(ws_str):
+
+        # 1. Workspace containment
+        try:
+            rel_to_ws = target.relative_to(resolved_ws)
+        except ValueError:
             raise ExecutionError(
                 f"Path escape blocked during apply: '{change.target_file}'."
             )
+
+        # 2. Block protected directories and metadata (including _rollback, executions, manifest.json)
+        for part in rel_to_ws.parts:
+            if part in PROTECTED_DIRS:
+                raise ExecutionError(
+                    f"Write blocked: target '{change.target_file}' passes through protected system directory '{part}'."
+                )
+        if target.name in PROTECTED_NAMES:
+            raise ExecutionError(
+                f"Write blocked: target '{target.name}' is a protected file."
+            )
+
+        # 3. Symlink check immediately before write (TOCTOU defense against symlink race attacks)
+        if target.is_symlink():
+            raise ExecutionError(
+                f"Symlink detected at target path '{change.target_file}' immediately before write."
+            )
+        for parent in (exec_workspace / change.target_file).parents:
+            if parent == exec_workspace:
+                break
+            if parent.is_symlink():
+                raise ExecutionError(
+                    f"Symlink ancestor detected in path '{change.target_file}'."
+                )
+
+        # 4. Hard link check (defense against hard link corruption)
+        if target.exists():
+            stat_res = target.stat()
+            if hasattr(stat_res, "st_nlink") and stat_res.st_nlink > 1:
+                raise ExecutionError(
+                    f"Hard link detected on target '{change.target_file}' (links: {stat_res.st_nlink}). Write blocked."
+                )
 
         if change.change_type == ChangeType.CREATE:
             rollback_mgr.record_created(change.target_file)
