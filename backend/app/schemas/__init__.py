@@ -15,6 +15,17 @@ from app.schemas.code_intelligence_schema import (
     SymbolResponse,
     CodebaseIndexResponse,
 )
+from app.schemas.planning_schema import (
+    RequestClassification,
+    PlanningRequest,
+    RepositoryContext,
+    CodeAnalysisResult,
+    PlannedTask,
+    RiskItem,
+    RiskAssessment,
+    ExecutionPlanResponse,
+    PlanApprovalResponse,
+)
 
 __all__ = [
     "ChatRequest",
@@ -33,4 +44,13 @@ __all__ = [
     "SymbolItem",
     "SymbolResponse",
     "CodebaseIndexResponse",
+    "RequestClassification",
+    "PlanningRequest",
+    "RepositoryContext",
+    "CodeAnalysisResult",
+    "PlannedTask",
+    "RiskItem",
+    "RiskAssessment",
+    "ExecutionPlanResponse",
+    "PlanApprovalResponse",
 ]

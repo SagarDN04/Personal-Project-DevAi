@@ -144,3 +144,4 @@ class CodebaseIndexResponse(BaseModel):
     files: List[FileIndexResponse] = Field(default_factory=list, description="File-level index details.")
     summary: Optional[str] = Field(None, description="Executive summary of codebase architecture.")
     created_at: str = Field(..., description="ISO 8601 timestamp of index generation.")
+

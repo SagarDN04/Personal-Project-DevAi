@@ -146,3 +146,4 @@ async def get_repository_dependencies(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to retrieve dependency graph: {str(exc)}",
         ) from exc
+

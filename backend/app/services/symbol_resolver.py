@@ -326,3 +326,4 @@ class SymbolResolver:
             total_methods=total_methods,
             symbols=symbol_items,
         )
+

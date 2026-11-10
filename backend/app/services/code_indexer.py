@@ -279,3 +279,4 @@ def get_code_indexer() -> CodeIndexer:
     if _code_indexer_instance is None:
         _code_indexer_instance = CodeIndexer()
     return _code_indexer_instance
+

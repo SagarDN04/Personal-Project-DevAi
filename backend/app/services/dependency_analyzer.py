@@ -139,3 +139,4 @@ class DependencyAnalyzer:
                 dfs(node)
 
         return cycles
+

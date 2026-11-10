@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes.ai_routes import router as ai_router
 from app.api.routes.repository_routes import router as repository_router
 from app.api.routes.code_intelligence_routes import router as code_intelligence_router
+from app.api.routes.planning_routes import router as planning_router
 from app.core.config import get_settings
 from app.schemas.ai_schema import HealthResponse
 
@@ -61,6 +62,7 @@ app.add_middleware(
 app.include_router(ai_router)
 app.include_router(repository_router)
 app.include_router(code_intelligence_router)
+app.include_router(planning_router)
 
 
 @app.get(
