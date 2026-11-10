@@ -238,3 +238,4 @@ def test_get_existing_repository_analysis(client: TestClient, mock_llm_service: 
 
     finally:
         app.dependency_overrides.clear()
+

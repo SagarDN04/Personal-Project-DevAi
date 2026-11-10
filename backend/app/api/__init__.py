@@ -2,5 +2,6 @@
 
 from app.api.routes.ai_routes import router as ai_router
 from app.api.routes.repository_routes import router as repository_router
+from app.api.routes.code_intelligence_routes import router as code_intelligence_router
 
-__all__ = ["ai_router", "repository_router"]
+__all__ = ["ai_router", "repository_router", "code_intelligence_router"]

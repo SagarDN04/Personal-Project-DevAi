@@ -88,3 +88,4 @@ class RepositoryInfoResponse(BaseModel):
     frameworks: List[str] = Field(default_factory=list)
     file_count: int = 0
     status: str
+

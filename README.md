@@ -84,31 +84,38 @@ DevPilot-AI/
 │   │   │   ├── __init__.py
 │   │   │   └── routes/
 │   │   │       ├── __init__.py
-│   │   │       ├── ai_routes.py         # AI endpoints: POST /api/ai/chat
-│   │   │       └── repository_routes.py # Ingestion endpoints: POST /api/repository/upload
+│   │   │       ├── ai_routes.py                 # AI endpoints: POST /api/ai/chat
+│   │   │       ├── repository_routes.py         # Ingestion endpoints: POST /api/repository/upload
+│   │   │       └── code_intelligence_routes.py  # Code Intelligence: /index, /symbols, /dependencies
 │   │   │
 │   │   ├── services/
 │   │   │   ├── __init__.py
-│   │   │   ├── llm_service.py           # Reusable Groq LLM service & custom exception mapping
-│   │   │   └── repository_service.py    # Safe ZIP extraction, scanner, and Groq summarizer
+│   │   │   ├── llm_service.py                   # Reusable Groq LLM service & custom exception mapping
+│   │   │   ├── repository_service.py            # Safe ZIP extraction, scanner, and Groq summarizer
+│   │   │   ├── ast_parser.py                    # Static Python AST analysis, functions, classes, imports
+│   │   │   ├── symbol_resolver.py               # Repository symbol catalog & internal/external resolution
+│   │   │   ├── dependency_analyzer.py           # Directed dependency graphs & circular cycle detection
+│   │   │   └── code_indexer.py                  # Incremental hash-based indexing orchestration
 │   │   │
 │   │   ├── schemas/
 │   │   │   ├── __init__.py
-│   │   │   ├── ai_schema.py             # Chat and Health Pydantic schemas
-│   │   │   └── repository_schema.py     # Repository analysis & structural schemas
+│   │   │   ├── ai_schema.py                     # Chat and Health Pydantic schemas
+│   │   │   ├── repository_schema.py             # Repository analysis & structural schemas
+│   │   │   └── code_intelligence_schema.py      # Codebase index, symbol, and dependency schemas
 │   │   │
 │   │   └── core/
 │   │       ├── __init__.py
-│   │       └── config.py         # App settings, workspace paths, API key masking
+│   │       └── config.py                        # App settings, workspace paths, API key masking
 │   │
 │   ├── tests/
 │   │   ├── __init__.py
-│   │   ├── conftest.py           # Pytest fixtures and mock client configurations
-│   │   ├── test_health.py        # Tests for /, /health, /docs, /openapi.json
-│   │   ├── test_ai_routes.py     # Tests for /api/ai/chat (validation, errors, CORS)
-│   │   ├── test_llm_service.py   # Unit tests for LLMService and credential safety
-│   │   ├── test_live_groq.py     # Live Groq API integration test
-│   │   └── test_repository_routes.py # Tests for ZIP upload, Zip Slip defense, and scanner
+│   │   ├── conftest.py                          # Pytest fixtures and mock client configurations
+│   │   ├── test_health.py                       # Tests for /, /health, /docs, /openapi.json (4 tests)
+│   │   ├── test_ai_routes.py                    # Tests for /api/ai/chat (validation, errors, CORS) (10 tests)
+│   │   ├── test_llm_service.py                  # Unit tests for LLMService and credential safety (6 tests)
+│   │   ├── test_live_groq.py                    # Live Groq API integration test (2 tests)
+│   │   ├── test_repository_routes.py            # Tests for ZIP upload, Zip Slip defense, and scanner (8 tests)
+│   │   └── test_code_intelligence.py            # Day 3 AST parser, symbols, dependencies, and index tests (17 tests)
 │   │
 │   ├── .env                      # Local secret environment variables (Git-ignored)
 │   ├── .env.example              # Sanitized environment template for reference
@@ -254,6 +261,10 @@ The server is now live at `http://127.0.0.1:8000`.
 | `POST` | `/api/ai/chat` | AI completion using Groq LLM | `200`, `401`, `422`, `429`, `502`, `503` |
 | `POST` | `/api/repository/upload` | Upload ZIP, extract safely, scan languages/frameworks, and summarize | `201`, `400`, `500` |
 | `GET` | `/api/repository/{id}` | Query cached repository structural analysis | `200`, `404`, `500` |
+| `POST` | `/api/repository/{id}/index` | Generate file-level AST index, symbols, and dependency graph | `200`, `404`, `500` |
+| `GET` | `/api/repository/{id}/index` | Retrieve codebase index for a repository | `200`, `404`, `500` |
+| `GET` | `/api/repository/{id}/symbols` | Retrieve all extracted functions, classes, and methods | `200`, `404`, `500` |
+| `GET` | `/api/repository/{id}/dependencies` | Retrieve directed dependency graph & circular dependency cycles | `200`, `404`, `500` |
 
 ### Detailed Endpoint Specifications
 
@@ -362,6 +373,100 @@ The server is now live at `http://127.0.0.1:8000`.
 - **Success Response (`200 OK`)**: Same schema as `/api/repository/upload`.
 - **Not Found (`404 Not Found`)**: If repository ID has not been analyzed or does not exist.
 
+#### 6. POST `/api/repository/{repository_id}/index`
+- **Description**: Initiates static AST parsing, symbol extraction, and dependency graph construction across all repository source files. Implements incremental change detection using file SHA-256 hashes.
+- **Success Response (`200 OK`)**:
+  ```json
+  {
+    "repository_id": "f0808150-ebd1-40be-b6a8-aa10f1ba2c18",
+    "repository_name": "my-service",
+    "total_files_indexed": 5,
+    "total_lines_of_code": 38,
+    "indexed_languages": ["Python"],
+    "total_functions": 3,
+    "total_classes": 2,
+    "total_methods": 2,
+    "files": [
+      {
+        "file_path": "app/main.py",
+        "language": "Python",
+        "size_bytes": 142,
+        "line_count": 6,
+        "file_hash": "a1b2c3...",
+        "functions": [{"name": "create_app", "parameters": [], "start_line": 4, "end_line": 5}],
+        "classes": [],
+        "imports": [{"source": "app.api.routes", "imported_names": ["router"], "line_number": 2}],
+        "symbols": ["create_app"],
+        "parsing_status": "success"
+      }
+    ],
+    "summary": "Indexed 5 files containing 3 functions and 2 classes.",
+    "created_at": "2026-11-10T13:03:22.687Z"
+  }
+  ```
+
+#### 7. GET `/api/repository/{repository_id}/index`
+- **Description**: Retrieves the cached codebase index for an indexed repository.
+- **Success Response (`200 OK`)**: Same schema as `/api/repository/{id}/index`.
+
+#### 8. GET `/api/repository/{repository_id}/symbols`
+- **Description**: Returns a consolidated catalog of all classes, functions, and methods across the codebase.
+- **Success Response (`200 OK`)**:
+  ```json
+  {
+    "repository_id": "f0808150-ebd1-40be-b6a8-aa10f1ba2c18",
+    "total_symbols": 7,
+    "total_functions": 3,
+    "total_classes": 2,
+    "total_methods": 2,
+    "symbols": [
+      {
+        "name": "Router",
+        "kind": "class",
+        "file_path": "app/api/routes.py",
+        "line_number": 3,
+        "end_line": 6,
+        "signature": "class Router"
+      },
+      {
+        "name": "route",
+        "kind": "method",
+        "file_path": "app/api/routes.py",
+        "line_number": 4,
+        "end_line": 5,
+        "signature": "def route(path: str)",
+        "parent": "Router"
+      }
+    ]
+  }
+  ```
+
+#### 9. GET `/api/repository/{repository_id}/dependencies`
+- **Description**: Returns the internal directed dependency graph, external third-party/stdlib package list, and detected circular dependency cycles.
+- **Success Response (`200 OK`)**:
+  ```json
+  {
+    "repository_id": "f0808150-ebd1-40be-b6a8-aa10f1ba2c18",
+    "nodes": ["app/api/routes.py", "app/main.py", "app/services/worker.py", "app/utils/helpers.py"],
+    "edges": [
+      {
+        "source": "app/main.py",
+        "target": "app/api/routes.py",
+        "imported_module": "app.api.routes",
+        "symbol": "router"
+      }
+    ],
+    "adjacency_list": {
+      "app/main.py": ["app/api/routes.py", "app/services/worker.py"],
+      "app/api/routes.py": ["app/services/worker.py"],
+      "app/services/worker.py": ["app/utils/helpers.py"]
+    },
+    "internal_dependencies_count": 4,
+    "external_dependencies": ["os"],
+    "circular_dependencies": []
+  }
+  ```
+
 ---
 
 ## 9. Testing Through Swagger UI
@@ -424,10 +529,47 @@ python -m pytest "DevPilot-AI/backend/tests" -v
 - `test_live_groq.py`:
   - `test_live_groq_client_completion`: Verifies live Groq API inference.
   - `test_live_chat_endpoint`: Verifies live end-to-end `POST /api/ai/chat`.
+- `test_repository_routes.py`:
+  - `test_upload_react_repository_success`: Tests React + Vite upload and scanner.
+  - `test_upload_python_fastapi_repository`: Tests Python + FastAPI upload and scanner.
+  - `test_upload_non_zip_rejected`: Validates non-zip files return 400.
+  - `test_upload_corrupt_zip_rejected`: Validates corrupt archives return 400.
+  - `test_upload_empty_zip_rejected`: Validates empty archives return 400.
+  - `test_zip_slip_path_traversal_defense`: Validates Zip Slip exploits are blocked.
+  - `test_exclude_unnecessary_folders`: Ensures node_modules and .git are ignored.
+  - `test_get_existing_repository_analysis`: Tests cached repository analysis lookup.
+- `test_code_intelligence.py`:
+  - `test_python_function_extraction`: Verifies parameters, docstrings, and return types.
+  - `test_python_class_extraction`: Verifies base classes, docstrings, and class bodies.
+  - `test_method_extraction`: Verifies methods inside classes with scope tracking.
+  - `test_import_extraction`: Verifies absolute, aliased, from-imports, and relative dot levels.
+  - `test_nested_function_extraction`: Verifies functions nested inside other functions.
+  - `test_syntax_error_handling`: Verifies files with broken syntax return `syntax_error` without crashing.
+  - `test_empty_source_file_handling`: Verifies blank/comment files return `empty`.
+  - `test_internal_dependency_resolution`: Verifies mapping internal imports to project files.
+  - `test_external_dependency_detection`: Verifies classifying third-party and standard library modules.
+  - `test_circular_dependency_detection`: Verifies cycle detection algorithm on `a.py -> b.py -> a.py`.
+  - `test_file_level_indexing`: Verifies end-to-end codebase indexing with hashes and line counts.
+  - `test_exclusion_of_unnecessary_directories`: Verifies node_modules, .git, venv are ignored.
+  - `test_secret_and_binary_file_exclusion`: Verifies .env, keys, and binary files are skipped.
+  - `test_invalid_repository_id`: Verifies 404 response for unknown repository IDs.
+  - `test_successful_index_retrieval`: Verifies POST and GET `/api/repository/{id}/index`.
+  - `test_symbol_api`: Verifies GET `/api/repository/{id}/symbols`.
+  - `test_dependency_api`: Verifies GET `/api/repository/{id}/dependencies`.
 
 ---
 
-## 11. Common Errors & Troubleshooting
+## 11. Known Limitations & Technical Notes
+
+1. **Dynamic Imports**: Imports constructed dynamically at runtime (e.g. `importlib.import_module(var)` or `__import__(name)`) cannot be statically analyzed via AST and are marked as external/unresolved.
+2. **Wildcard Imports**: `from module import *` imports are tracked as wildcard imports, but specific imported symbols are not expanded into file-level symbol tables without full runtime namespace execution.
+3. **Complex Sys.path Mutations**: Runtime modifications to `sys.path.append(...)` inside project code are not executed during static analysis (by security design).
+4. **AST Language Support**: Deep AST syntax extraction (functions, classes, methods) currently targets Python source files. Other languages (TypeScript, JavaScript, Go, Rust, Java) are indexed for metadata (size, line count, checksum) and will receive dedicated tree-sitter AST parsers in subsequent milestones.
+5. **No Code Execution**: Under no circumstances does the Code Intelligence Engine execute or evaluate uploaded source code. All analysis is purely static and sandboxed.
+
+---
+
+## 12. Common Errors & Troubleshooting
 
 ### 1. `ModuleNotFoundError: No module named 'app'`
 - **Cause**: Python cannot find the `app` package because the working directory or `PYTHONPATH` is not set to the `backend` folder.
@@ -462,10 +604,16 @@ python -m pytest "DevPilot-AI/backend/tests" -v
 
 ---
 
-## 12. Future Milestones Roadmap
+## 13. Project Roadmap
 
-- **Day 2**: LangGraph Integration & Multi-Agent State Graph Foundation.
-- **Day 3**: Repository Analysis Agent (AST parsing, dependency graphs, project scanning).
+- **Day 1**: Backend Foundation & Groq API Integration (`openai/gpt-oss-120b`). *(Completed)*
+- **Day 2**: Repository Analysis Agent (Safe ZIP extraction, bloat pruning, language/framework scanner, AI summary). *(Completed)*
+- **Day 3**: AST Code Parsing, Dependency Graph Extraction, Codebase Indexing & Symbol Resolution. *(Completed)*
+- **Day 4**: Planning & Supervisor Multi-Agent System (Task decomposition and step verification).
+- **Day 5**: Developer & Debugging Agents (Code generation, patch synthesis, test repair).
+- **Day 6**: Testing & Code Review Agents (Automated test authoring, security linting).
+- **Day 7**: Sandboxed Execution (Docker container execution & Git integration).
+- **Day 8**: Frontend Dashboard (React/Vite workspace interface).
 - **Day 4**: Planning & Supervisor Agents (task breakdown and step verification).
 - **Day 5**: Developer & Debugging Agents (code generation and test failure fixing).
 - **Day 6**: Testing & Code Review Agents (automated test authoring, style linting).
