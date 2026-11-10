@@ -262,3 +262,4 @@ def get_supervisor_agent() -> SupervisorAgent:
     if _supervisor_agent_instance is None:
         _supervisor_agent_instance = SupervisorAgent()
     return _supervisor_agent_instance
+

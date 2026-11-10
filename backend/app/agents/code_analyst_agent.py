@@ -166,3 +166,4 @@ class CodeAnalystAgent:
             )
         obs.append("Maintain existing type annotations, docstring conventions, and Pydantic validation patterns.")
         return obs
+

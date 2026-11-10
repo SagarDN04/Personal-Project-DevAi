@@ -26,6 +26,19 @@ from app.schemas.planning_schema import (
     ExecutionPlanResponse,
     PlanApprovalResponse,
 )
+from app.schemas.execution_schema import (
+    ChangeType,
+    ExecutionStatus,
+    TaskExecutionStatus,
+    ValidationStatus,
+    CodeChange,
+    PatchValidationResult,
+    TaskExecutionResult,
+    ExecutionRequest,
+    ExecutionResponse,
+    ExecutionStatusResponse,
+    RollbackResponse,
+)
 
 __all__ = [
     "ChatRequest",
@@ -53,4 +66,15 @@ __all__ = [
     "RiskAssessment",
     "ExecutionPlanResponse",
     "PlanApprovalResponse",
+    "ChangeType",
+    "ExecutionStatus",
+    "TaskExecutionStatus",
+    "ValidationStatus",
+    "CodeChange",
+    "PatchValidationResult",
+    "TaskExecutionResult",
+    "ExecutionRequest",
+    "ExecutionResponse",
+    "ExecutionStatusResponse",
+    "RollbackResponse",
 ]

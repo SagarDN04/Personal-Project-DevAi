@@ -467,6 +467,36 @@ The server is now live at `http://127.0.0.1:8000`.
   }
   ```
 
+#### 10. POST `/api/planning/{repository_id}/plan` (Day 4)
+- **Description**: Decomposes a user software request into an atomic, dependency-ordered, topologically staged execution plan with risk assessment (`PENDING_APPROVAL`).
+- **Request Body**:
+  ```json
+  {
+    "request": "Add JWT authentication to my FastAPI service",
+    "constraints": ["Use PyJWT", "Preserve existing user models"]
+  }
+  ```
+
+#### 11. POST `/api/planning/{repository_id}/plan/{plan_id}/approve` (Day 4)
+- **Description**: Explicitly records user approval for an execution plan. Sets `approval_status = "APPROVED"`. Invariant: Zero repository files are touched in Day 4.
+
+#### 12. POST `/api/execution/{repository_id}/plan/{plan_id}/execute` (Day 5)
+- **Description**: Triggers code generation and safe patch execution on an isolated working copy of the repository.
+- **Request Body**:
+  ```json
+  {
+    "confirm_execution": true,
+    "execution_notes": "Proceed with JWT authentication implementation"
+  }
+  ```
+- **Success Response (`202 Accepted`)**: Returns per-task execution results, created/modified/deleted files, and overall status (`COMPLETED`, `PARTIALLY_COMPLETED`, or `FAILED`).
+
+#### 13. GET `/api/execution/{repository_id}/{execution_id}` (Day 5)
+- **Description**: Retrieves current execution lifecycle status, task counts, changed files summary, and rollback availability.
+
+#### 14. POST `/api/execution/{repository_id}/{execution_id}/rollback` (Day 5)
+- **Description**: Restores modified/deleted files from pre-execution snapshots and removes created files. Enforces idempotent guard against double-rollback.
+
 ---
 
 ## 9. Testing Through Swagger UI
@@ -556,6 +586,46 @@ python -m pytest "DevPilot-AI/backend/tests" -v
   - `test_successful_index_retrieval`: Verifies POST and GET `/api/repository/{id}/index`.
   - `test_symbol_api`: Verifies GET `/api/repository/{id}/symbols`.
   - `test_dependency_api`: Verifies GET `/api/repository/{id}/dependencies`.
+- `test_planning_agents.py`:
+  - `test_supervisor_request_validation`: Verifies input length limits and rejection of empty prompts.
+  - `test_request_classification`: Tests categorization (AUTHENTICATION, BUG_FIX, DATABASE, etc.).
+  - `test_repository_context_retrieval`: Verifies loading indexed codebase stats and symbols into context.
+  - `test_code_analyst_relevant_file_extraction`: Asserts relevant files and symbols are extracted from AST index.
+  - `test_planning_agent_task_generation`: Verifies atomic task decomposition with validation criteria.
+  - `test_task_dependency_validation`: Confirms non-existent prerequisites and circular dependencies raise errors.
+  - `test_task_router_assignment`: Verifies agent capability matching and Kahn's topological staging.
+  - `test_risk_analyzer_severity_classification`: Tests dependency centrality analysis and security risk scoring.
+  - `test_structured_execution_plan_generation`: Tests end-to-end multi-agent plan creation.
+  - `test_invalid_repository_handling`: Verifies 404 response for missing repository.
+  - `test_missing_code_index_handling`: Verifies automatic on-demand index creation.
+  - `test_groq_api_failure_handling`: Verifies graceful fallback to deterministic planning heuristics.
+  - `test_plan_retrieval`: Tests `GET /api/planning/{repo_id}/plan/{plan_id}`.
+  - `test_plan_approval`: Tests `POST /api/planning/{repo_id}/plan/{plan_id}/approve`.
+  - `test_approval_does_not_execute_code_modifications`: Invariant test ensuring workspace files remain 100% untouched.
+- `test_code_execution.py` (Day 5):
+  - `test_code_generation_with_mock_llm`: Verifies CodeGenerationAgent produces structured CodeChange list.
+  - `test_malformed_llm_output_returns_empty`: Verifies malformed JSON produces a safe fallback rather than crashing.
+  - `test_groq_service_failure_returns_empty`: Verifies API failures are handled gracefully.
+  - `test_valid_unified_diff_validation`: Verifies PatchValidator accepts valid unified diffs against existing files.
+  - `test_empty_unified_diff_rejected`: Verifies MODIFY change with empty diff is rejected.
+  - `test_path_traversal_rejected`: Blocks `../../` path traversal exploits.
+  - `test_absolute_path_rejected`: Blocks absolute paths (`/etc/passwd`, `C:\...`).
+  - `test_symlink_escape_detection`: Detects symlinks escaping the workspace boundary.
+  - `test_env_file_modification_rejected`: Blocks modification of `.env`, `.env.*`, and credential files.
+  - `test_unauthorized_execution_rejected`: Rejects execution requests with `confirm_execution=False`.
+  - `test_unapproved_plan_rejected`: Rejects plans in `PENDING_APPROVAL` status.
+  - `test_create_operation`: Verifies CREATE operation creates files in the isolated workspace.
+  - `test_modify_operation`: Verifies MODIFY operation applies unified diffs.
+  - `test_delete_operation`: Verifies DELETE operation removes target files with rollback backup.
+  - `test_rollback_modified_files`: Restores modified files to their original pre-execution byte content.
+  - `test_rollback_created_files`: Removes created files during rollback.
+  - `test_rollback_deleted_files`: Re-creates deleted files from pre-execution snapshots.
+  - `test_partial_execution_failure`: Handles mixed outcomes reporting PARTIALLY_COMPLETED or FAILED.
+  - `test_duplicate_execution_rejected`: Blocks executing the same plan twice.
+  - `test_execution_status_retrieval`: Tests `GET /api/execution/{repo_id}/{execution_id}`.
+  - `test_original_repository_untouched`: **Crucial Invariant:** Confirms the original repository is 100% untouched.
+  - `test_rollback_twice_raises_error`: Enforces rollback idempotency guard.
+  - `test_task_id_not_in_plan_rejected`: Rejects patches with task IDs not in the approved plan.
 
 ---
 

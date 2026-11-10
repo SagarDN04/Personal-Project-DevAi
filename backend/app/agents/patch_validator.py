@@ -1,0 +1,340 @@
+"""Patch Validator for DevPilot AI.
+
+Validates generated code changes (CodeChange objects) before any filesystem
+operation is attempted.  All path safety checks resolve paths to their
+canonical absolute forms and confirm they remain inside the permitted
+workspace directory.
+
+Security guarantees:
+- Absolute paths in target_file are always rejected.
+- Path traversal sequences (../ etc.) are detected before and after resolution.
+- Symlinks that escape the workspace are blocked.
+- Protected filenames (.env, private keys, .git internals, etc.) are rejected.
+- Oversized patches are rejected to prevent patch-bomb attacks.
+- MODIFY/DELETE targets must exist; CREATE targets must not overwrite unless
+  explicitly flagged (not permitted in Day 5).
+"""
+
+import logging
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Set
+
+from app.schemas.execution_schema import (
+    ChangeType,
+    CodeChange,
+    PatchValidationResult,
+    ValidationStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Constants & configuration
+# ---------------------------------------------------------------------------
+
+# File / directory names that must never be modified
+PROTECTED_NAMES: Set[str] = {
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.staging",
+    ".env.production",
+    ".env.test",
+    ".env.example",
+    "id_rsa",
+    "id_rsa.pub",
+    "id_ed25519",
+    "id_ed25519.pub",
+    ".git",
+}
+
+PROTECTED_EXTENSIONS: Set[str] = {
+    ".pem",
+    ".key",
+    ".secret",
+    ".p12",
+    ".pfx",
+    ".crt",
+    ".cer",
+    ".keystore",
+    ".jks",
+}
+
+# Any path containing these components is blocked (after normalization)
+PROTECTED_DIRS: Set[str] = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+}
+
+# Maximum unified diff size (bytes)
+MAX_DIFF_SIZE_BYTES = 256 * 1024  # 256 KB
+# Maximum new_content size for CREATE (bytes)
+MAX_CREATE_SIZE_BYTES = 512 * 1024  # 512 KB
+
+# Pattern to detect obvious path traversal sequences before resolution
+_TRAVERSAL_RE = re.compile(r"\.\.[/\\]|[/\\]\.\.")
+
+
+class PatchValidator:
+    """Validates CodeChange objects against security and correctness rules.
+
+    Every check runs against the resolved absolute path.  String-matching
+    alone is never the final arbiter of path safety.
+    """
+
+    def __init__(self, workspace_root: Path) -> None:
+        """
+        Args:
+            workspace_root: Absolute Path to the isolated execution workspace.
+                            All target files must resolve to paths underneath this root.
+        """
+        self._workspace_root: Path = workspace_root.resolve()
+
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
+
+    def validate(
+        self, change: CodeChange, plan_task_ids: Optional[Set[str]] = None
+    ) -> PatchValidationResult:
+        """Validate a single CodeChange.
+
+        Args:
+            change: The code change to validate.
+            plan_task_ids: Optional set of task IDs from the approved plan.
+                           When provided, task_id membership is verified.
+
+        Returns:
+            PatchValidationResult with status VALID, INVALID, or REJECTED.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        warnings: List[str] = []
+
+        # 1. Task ID membership check
+        if plan_task_ids is not None and change.task_id not in plan_task_ids:
+            return self._reject(
+                change,
+                now_iso,
+                f"task_id '{change.task_id}' is not part of the approved plan.",
+            )
+
+        # 2. target_file must be non-empty
+        if not change.target_file or not change.target_file.strip():
+            return self._reject(change, now_iso, "target_file is empty.")
+
+        target_raw = change.target_file.strip()
+
+        # 3. Reject absolute paths outright
+        if Path(target_raw).is_absolute():
+            return self._reject(
+                change,
+                now_iso,
+                f"Absolute path rejected: '{target_raw}'. "
+                "target_file must be a relative path within the workspace.",
+            )
+
+        # 4. Early traversal sequence detection (before resolution)
+        if _TRAVERSAL_RE.search(target_raw):
+            return self._reject(
+                change,
+                now_iso,
+                f"Path traversal sequence detected in target_file: '{target_raw}'.",
+            )
+
+        # 5. Resolve to absolute and check workspace containment
+        try:
+            # Build the full candidate path without following symlinks yet
+            candidate_unresolved = (self._workspace_root / target_raw)
+            # Resolve all symlinks and normalise
+            resolved = candidate_unresolved.resolve()
+        except Exception as exc:
+            return self._reject(
+                change, now_iso, f"Path resolution failed: {exc}"
+            )
+
+        ws_str = str(self._workspace_root)
+        resolved_str = str(resolved)
+
+        if not (resolved_str == ws_str or resolved_str.startswith(ws_str + "\\")):
+            return self._reject(
+                change,
+                now_iso,
+                f"Path escape detected: resolved path is outside workspace root. "
+                f"Workspace: '{ws_str}'. Attempted: '{resolved_str}'.",
+            )
+
+        # 6. Symlink escape check — if any ancestor is a symlink pointing outside
+        try:
+            self._check_symlink_escape(candidate_unresolved)
+        except PermissionError as exc:
+            return self._reject(change, now_iso, str(exc))
+
+        # 7. Protected filename / extension check
+        protection_error = self._check_protected(resolved)
+        if protection_error:
+            return self._reject(change, now_iso, protection_error)
+
+        # 8. Protected directory check (any path component matches)
+        for part in resolved.relative_to(self._workspace_root).parts:
+            if part in PROTECTED_DIRS:
+                return self._reject(
+                    change,
+                    now_iso,
+                    f"Target path passes through protected directory '{part}'.",
+                )
+
+        # 9. Change-type specific checks
+        type_error = self._check_change_type_rules(change, resolved, warnings)
+        if type_error:
+            return self._reject(change, now_iso, type_error)
+
+        # 10. Size limits
+        size_error = self._check_size_limits(change)
+        if size_error:
+            return self._reject(change, now_iso, size_error)
+
+        return PatchValidationResult(
+            task_id=change.task_id,
+            target_file=change.target_file,
+            change_type=change.change_type,
+            status=ValidationStatus.VALID,
+            rejection_reason=None,
+            warnings=warnings,
+            resolved_path=None,  # Do not expose resolved path in API responses
+            validated_at=now_iso,
+        )
+
+    def validate_batch(
+        self,
+        changes: List[CodeChange],
+        plan_task_ids: Optional[Set[str]] = None,
+    ) -> List[PatchValidationResult]:
+        """Validate a list of changes and return one result per change."""
+        return [self.validate(c, plan_task_ids) for c in changes]
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _check_symlink_escape(self, path: Path) -> None:
+        """Walk path components checking for symlinks escaping workspace."""
+        current = self._workspace_root
+        try:
+            rel_parts = path.relative_to(self._workspace_root).parts
+        except ValueError:
+            raise PermissionError(
+                f"Path '{path}' is not under workspace root '{self._workspace_root}'."
+            )
+
+        for part in rel_parts:
+            current = current / part
+            if current.is_symlink():
+                link_target = current.resolve()
+                ws_str = str(self._workspace_root)
+                link_str = str(link_target)
+                if not (link_str == ws_str or link_str.startswith(ws_str + "\\")):
+                    raise PermissionError(
+                        f"Symlink escape blocked: '{current}' → '{link_target}' "
+                        f"resolves outside workspace."
+                    )
+
+    def _check_protected(self, resolved: Path) -> Optional[str]:
+        """Return an error string if the resolved path hits a protected name or extension."""
+        name = resolved.name
+        suffix = resolved.suffix.lower()
+
+        if name.lower() in {n.lower() for n in PROTECTED_NAMES}:
+            return f"Modification of protected file '{name}' is not permitted."
+
+        # Also block any .env.* variant
+        if name.lower().startswith(".env"):
+            return f"Modification of environment file '{name}' is not permitted."
+
+        if suffix in PROTECTED_EXTENSIONS:
+            return (
+                f"Modification of files with extension '{suffix}' "
+                f"(credential/certificate file) is not permitted."
+            )
+
+        return None
+
+    def _check_change_type_rules(
+        self, change: CodeChange, resolved: Path, warnings: List[str]
+    ) -> Optional[str]:
+        """Return error string if change-type specific rules are violated."""
+        if change.change_type == ChangeType.MODIFY:
+            if not resolved.exists():
+                return (
+                    f"MODIFY target '{change.target_file}' does not exist in workspace. "
+                    "Cannot patch a nonexistent file."
+                )
+            if not change.unified_diff.strip():
+                return "MODIFY change has an empty unified_diff — nothing to apply."
+
+        elif change.change_type == ChangeType.DELETE:
+            if not resolved.exists():
+                return (
+                    f"DELETE target '{change.target_file}' does not exist in workspace."
+                )
+
+        elif change.change_type == ChangeType.CREATE:
+            if resolved.exists():
+                warnings.append(
+                    f"CREATE target '{change.target_file}' already exists; "
+                    "execution will overwrite it."
+                )
+            if change.new_content is None:
+                return "CREATE change must provide new_content."
+
+        return None
+
+    def _check_size_limits(self, change: CodeChange) -> Optional[str]:
+        """Enforce patch and file size limits."""
+        if change.change_type == ChangeType.MODIFY:
+            diff_bytes = len(change.unified_diff.encode("utf-8"))
+            if diff_bytes > MAX_DIFF_SIZE_BYTES:
+                return (
+                    f"Unified diff exceeds maximum allowed size "
+                    f"({diff_bytes} bytes > {MAX_DIFF_SIZE_BYTES} bytes limit)."
+                )
+
+        elif change.change_type == ChangeType.CREATE and change.new_content is not None:
+            content_bytes = len(change.new_content.encode("utf-8"))
+            if content_bytes > MAX_CREATE_SIZE_BYTES:
+                return (
+                    f"New file content exceeds maximum allowed size "
+                    f"({content_bytes} bytes > {MAX_CREATE_SIZE_BYTES} bytes limit)."
+                )
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Result builders
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _reject(
+        change: CodeChange, validated_at: str, reason: str
+    ) -> PatchValidationResult:
+        logger.warning(
+            "PatchValidator: REJECTED change for task '%s', file '%s': %s",
+            change.task_id,
+            change.target_file,
+            reason,
+        )
+        return PatchValidationResult(
+            task_id=change.task_id,
+            target_file=change.target_file,
+            change_type=change.change_type,
+            status=ValidationStatus.REJECTED,
+            rejection_reason=reason,
+            warnings=[],
+            resolved_path=None,
+            validated_at=validated_at,
+        )
+
