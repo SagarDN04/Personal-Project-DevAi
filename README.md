@@ -626,6 +626,16 @@ python -m pytest "DevPilot-AI/backend/tests" -v
   - `test_original_repository_untouched`: **Crucial Invariant:** Confirms the original repository is 100% untouched.
   - `test_rollback_twice_raises_error`: Enforces rollback idempotency guard.
   - `test_task_id_not_in_plan_rejected`: Rejects patches with task IDs not in the approved plan.
+- `test_validation_agents.py` (Day 6 — 52 tests):
+  - **Framework Detection (9 tests):** pytest from `pytest.ini`; pytest from `conftest.py`; pytest from `pyproject.toml`; unittest from `test*.py` files; npm from `package.json` with test script; Maven from `pom.xml`; Gradle from `build.gradle`; UNKNOWN when nothing matches; UNKNOWN gracefully for missing workspace.
+  - **Allowlist Enforcement (3 tests):** All returned commands match ALLOWED_COMMANDS; no shell metacharacters in commands; `package.json` without test script does not trigger npm detection.
+  - **SandboxManager — Docker Unavailability (3 tests):** `ImportError` raises `SandboxUnavailableError`; daemon unreachable raises `SandboxUnavailableError`; `SandboxUnavailableError` is a proper Exception.
+  - **SandboxManager — Container Config (7 tests):** `network_disabled=True`; `user="65534:65534"` (non-root); mem/cpu/pids resource limits set; `cap_drop=["ALL"]`; empty `environment` dict; container removed on exception; `timed_out=True` on timeout.
+  - **ResultAnalyzer Parsing (9 tests):** pytest full summary; pytest all-passed; pytest errors-only; unittest OK; unittest FAILED; Maven summary; unparseable output is_complete=False; UNKNOWN framework returns incomplete; ANSI escape codes stripped.
+  - **QualityGate Decisions (7 tests):** PASSED on good evidence; FAILED on non-zero exit; FAILED on parsed failures; BLOCKED on sandbox unavailable; INCOMPLETE on is_complete=False; INCOMPLETE on zero passed/failed; BLOCKED takes priority.
+  - **TestRunnerAgent Eligibility (4 tests):** FAILED status rejected; PENDING status rejected; missing execution raises FileNotFoundError; duplicate validation rejected.
+  - **TestRunnerAgent Persistence (6 tests):** Record written to disk; get_validation() returns by ID; get_report_for_execution() finds by exec ID; missing ID raises FileNotFoundError; BLOCKED when Docker unavailable; INCOMPLETE when no framework.
+  - **API Endpoints (4 tests):** 400 for ineligible execution; 404 for missing execution report; 404 for missing validation ID; 202 with BLOCKED when Docker unavailable.
 
 ---
 
@@ -679,14 +689,127 @@ python -m pytest "DevPilot-AI/backend/tests" -v
 - **Day 1**: Backend Foundation & Groq API Integration (`openai/gpt-oss-120b`). *(Completed)*
 - **Day 2**: Repository Analysis Agent (Safe ZIP extraction, bloat pruning, language/framework scanner, AI summary). *(Completed)*
 - **Day 3**: AST Code Parsing, Dependency Graph Extraction, Codebase Indexing & Symbol Resolution. *(Completed)*
-- **Day 4**: Planning & Supervisor Multi-Agent System (Task decomposition and step verification).
-- **Day 5**: Developer & Debugging Agents (Code generation, patch synthesis, test repair).
-- **Day 6**: Testing & Code Review Agents (Automated test authoring, security linting).
-- **Day 7**: Sandboxed Execution (Docker container execution & Git integration).
-- **Day 8**: Frontend Dashboard (React/Vite workspace interface).
-- **Day 4**: Planning & Supervisor Agents (task breakdown and step verification).
-- **Day 5**: Developer & Debugging Agents (code generation and test failure fixing).
-- **Day 6**: Testing & Code Review Agents (automated test authoring, style linting).
-- **Day 7**: Sandboxed Execution (Docker container execution & Git integration).
-- **Day 8**: Frontend Dashboard (React/Vite workspace interface).
+- **Day 4**: Planning & Supervisor Multi-Agent System (Task decomposition and step verification). *(Completed)*
+- **Day 5**: Code Generation Agent & Safe Patch Execution Engine (unified diffs, isolated workspaces, rollback). *(Completed)*
+- **Day 6**: Automated Testing, Docker Sandbox Execution & Quality Gate. *(Completed)*
+- **Day 7**: Frontend Dashboard (React/Vite workspace interface).
+- **Day 8**: GitHub Integration & PR Automation.
+
+---
+
+## 14. Day 6 — Automated Testing, Docker Sandbox & Quality Gate
+
+### Architecture
+
+```
+POST /api/validation/{repo_id}/{exec_id}/run
+        │
+        ▼
+TestRunnerAgent
+        │
+        ├─ Load execution_state.json → assert COMPLETED or PARTIALLY_COMPLETED
+        ├─ Duplicate guard (in-memory + disk)
+        │
+        ├─ TestCommandDetector
+        │        └─ Inspect workspace → (TestFramework, allowlisted command)
+        │
+        ├─ SandboxManager (Docker SDK)
+        │        └─ Ephemeral container: non-root, no network, 512 MiB, 50% CPU, 64 PIDs
+        │
+        ├─ ResultAnalyzer
+        │        └─ Regex parse stdout/stderr → ParsedTestResult (passed/failed/errors/skipped)
+        │
+        ├─ QualityGate (deterministic — no LLM)
+        │        └─ PASSED | FAILED | BLOCKED | INCOMPLETE
+        │
+        └─ LLMService (optional) → llm_explanation (never influences decision)
+                │
+                └─ Persist ValidationRecord to workspace/{repo_id}/validations/{id}.json
+```
+
+### Supported Test Frameworks
+
+| Framework | Detection Signal | Docker Image | Command |
+|-----------|-----------------|--------------|---------|
+| **pytest** | `pytest.ini`, `conftest.py`, `pyproject.toml [tool.pytest.ini_options]`, `setup.cfg [tool:pytest]` | `python:3.11-slim` | `pytest --tb=short -v --no-header` |
+| **unittest** | `test*.py` files (fallback) | `python:3.11-slim` | `python -m unittest discover -v` |
+| **npm test** | `package.json` with `"test"` script | `node:20-slim` | `npm test -- --ci` |
+| **Maven** | `pom.xml` | `maven:3.9-eclipse-temurin-21-alpine` | `mvn test -B` |
+| **Gradle** | `build.gradle` or `build.gradle.kts` | `gradle:8-jdk21-alpine` | `gradle test --console=plain` |
+
+### Docker Security Configuration
+
+| Constraint | Value | Purpose |
+|-----------|-------|---------|
+| `network_disabled` | `True` | No internet access from test container |
+| `user` | `65534:65534` (nobody) | Non-root execution |
+| `privileged` | `False` | No host privilege escalation |
+| `cap_drop` | `["ALL"]` | All Linux capabilities dropped |
+| `mem_limit` | `512m` | Memory cap per container |
+| `cpu_quota` | `50000` (50 %) | CPU cap (half a core) |
+| `pids_limit` | `64` | Process count limit |
+| `read_only` | `True` | Root FS is read-only |
+| `environment` | `{}` | No host env vars forwarded |
+| Writable tmpfs | `/tmp`, `/.pytest_cache`, `/root/.cache` | Test runner temp directories only |
+| Container cleanup | `container.remove(force=True)` in `finally` | Always removed, even on exception |
+
+### Quality Gate Decision Rules
+
+| Priority | Condition | Decision |
+|----------|-----------|---------|
+| 1 | `sandbox_blocked=True` | **BLOCKED** |
+| 2 | `parsed.is_complete=False` | **INCOMPLETE** |
+| 3 | `exit_code != 0` or `failed > 0` or `errors > 0` | **FAILED** |
+| 4 | `exit_code == 0` and `passed > 0` and `failed == 0` and `errors == 0` | **PASSED** |
+| 5 | Anything else | **INCOMPLETE** |
+
+> **Important:** The LLM never influences `quality_gate_decision`. It only produces `llm_explanation` after the decision is determined.
+
+### API Endpoints (Day 6)
+
+| Method | Path | Status | Description |
+|--------|------|--------|-------------|
+| `POST` | `/api/validation/{repo_id}/{exec_id}/run` | 202 | Run Docker sandbox tests |
+| `GET` | `/api/validation/{repo_id}/{validation_id}` | 200 | Lightweight status |
+| `GET` | `/api/validation/{repo_id}/{exec_id}/report` | 200 | Full report with output |
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/api/validation/{repo_id}/{exec_id}/run \
+     -H "Content-Type: application/json" \
+     -d '{"run_notes": "Post-Day-5 quality check"}'
+```
+
+**Example response:**
+```json
+{
+  "validation_id": "a1b2c3d4-...",
+  "quality_gate_decision": "PASSED",
+  "framework": "pytest",
+  "parsed_result": {"passed": 47, "failed": 0, "errors": 0, "skipped": 1, "is_complete": true},
+  "duration_seconds": 12.4,
+  "message": "Quality gate passed — all tests passed."
+}
+```
+
+### Running Tests
+
+```powershell
+# Full suite (Day 1–6)
+cd "C:\Sagar\Personal Project"
+$env:PYTHONPATH = "DevPilot-AI/backend"
+python -m pytest "DevPilot-AI/backend/tests" -v
+
+# Day 6 only
+python -m pytest "DevPilot-AI/backend/tests/test_validation_agents.py" -v
+```
+
+> **Note:** All Docker calls are mocked in the test suite. Real Docker execution requires Docker Desktop running. The sandbox never falls back to host execution when Docker is unavailable; it returns `BLOCKED`.
+
+### Known Limitations (Day 6)
+
+1. **Docker required:** If Docker Desktop is not running, all validation requests return `BLOCKED`. There is no host execution fallback by design.
+2. **Image availability:** Docker images must be pullable. Air-gapped environments need pre-loaded images.
+3. **Large repositories:** Test discovery inside Docker is limited to the execution workspace copy, not the full repository.
+4. **LLM explanation:** The Groq LLM explanation is optional and skipped when `GROQ_API_KEY` is not configured; `quality_gate_decision` is unaffected.
 

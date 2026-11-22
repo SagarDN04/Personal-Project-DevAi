@@ -1,0 +1,834 @@
+"""Day 6 — Automated Testing, Sandbox Execution & Quality Gate — Test Suite.
+
+Tests are grouped into sections:
+  1.  Framework detection (TestCommandDetector)
+  2.  Allowlist enforcement (TestCommandDetector)
+  3.  SandboxManager — Docker unavailability
+  4.  SandboxManager — container config assertions (mocked Docker)
+  5.  ResultAnalyzer — per-framework output parsing
+  6.  QualityGate — decision rules
+  7.  TestRunnerAgent — eligibility and duplicate guard
+  8.  TestRunnerAgent — persistence and retrieval
+  9.  API endpoints — integration tests via FastAPI TestClient
+
+All Docker calls are mocked with unittest.mock.  Real Docker tests are
+intentionally not included; real execution requires a live Docker daemon.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+from typing import List
+from unittest.mock import MagicMock, patch, PropertyMock
+
+import pytest
+
+# ---------------------------------------------------------------------------
+# Path bootstrap (mirrors conftest.py)
+# ---------------------------------------------------------------------------
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from fastapi.testclient import TestClient
+
+from app.agents.quality_gate import QualityGate
+from app.agents.result_analyzer import ResultAnalyzer
+from app.agents.test_command_detector import TestCommandDetector, ALLOWED_COMMANDS
+from app.schemas.validation_schema import (
+    ParsedTestResult,
+    QualityGateDecision,
+    TestFramework,
+    ValidationRecord,
+)
+from app.services.sandbox_manager import SandboxManager, SandboxUnavailableError
+
+
+# ===========================================================================
+# Helpers
+# ===========================================================================
+
+
+def _make_workspace(tmp_path: Path, **files: str) -> Path:
+    """Create a temp workspace with the given filename→content mapping."""
+    for name, content in files.items():
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    return tmp_path
+
+
+def _make_execution_state(tmp_path: Path, repo_id: str, exec_id: str, status: str) -> Path:
+    """Create a minimal execution workspace with an execution_state.json."""
+    exec_dir = tmp_path / repo_id / "executions" / exec_id
+    exec_dir.mkdir(parents=True, exist_ok=True)
+    state = {
+        "execution_id": exec_id,
+        "plan_id": "plan-001",
+        "repository_id": repo_id,
+        "status": status,
+    }
+    (exec_dir / "execution_state.json").write_text(
+        json.dumps(state), encoding="utf-8"
+    )
+    return exec_dir
+
+
+# ===========================================================================
+# SECTION 1 — Framework Detection
+# ===========================================================================
+
+
+class TestFrameworkDetection:
+    """TestCommandDetector correctly identifies test frameworks."""
+
+    def test_pytest_detected_from_pytest_ini(self, tmp_path):
+        """Framework: pytest detected when pytest.ini is present."""
+        ws = _make_workspace(tmp_path, **{"pytest.ini": "[pytest]\n"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.PYTEST
+        assert cmd == ALLOWED_COMMANDS[TestFramework.PYTEST]
+
+    def test_pytest_detected_from_conftest(self, tmp_path):
+        """Framework: pytest detected when conftest.py is present at root."""
+        ws = _make_workspace(tmp_path, **{"conftest.py": "# fixtures\n"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.PYTEST
+
+    def test_pytest_detected_from_pyproject_toml(self, tmp_path):
+        """Framework: pytest detected when pyproject.toml has [tool.pytest.ini_options]."""
+        ws = _make_workspace(
+            tmp_path,
+            **{"pyproject.toml": "[tool.pytest.ini_options]\ntestpaths = ['tests']\n"},
+        )
+        detector = TestCommandDetector()
+        fw, _ = detector.detect(ws)
+        assert fw == TestFramework.PYTEST
+
+    def test_unittest_detected_from_test_py_files(self, tmp_path):
+        """Framework: unittest detected via test*.py files when no pytest config."""
+        ws = _make_workspace(tmp_path, **{"tests/test_example.py": "import unittest\n"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.UNITTEST
+        assert cmd == ALLOWED_COMMANDS[TestFramework.UNITTEST]
+
+    def test_npm_test_detected_from_package_json(self, tmp_path):
+        """Framework: npm test detected from package.json with test script."""
+        pkg = json.dumps({"name": "my-app", "scripts": {"test": "jest"}})
+        ws = _make_workspace(tmp_path, **{"package.json": pkg})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.NPM_TEST
+        assert cmd == ALLOWED_COMMANDS[TestFramework.NPM_TEST]
+
+    def test_maven_detected_from_pom_xml(self, tmp_path):
+        """Framework: Maven detected when pom.xml is present."""
+        ws = _make_workspace(tmp_path, **{"pom.xml": "<project/>"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.MAVEN
+        assert cmd == ALLOWED_COMMANDS[TestFramework.MAVEN]
+
+    def test_gradle_detected_from_build_gradle(self, tmp_path):
+        """Framework: Gradle detected when build.gradle is present."""
+        ws = _make_workspace(tmp_path, **{"build.gradle": "apply plugin: 'java'\n"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.GRADLE
+        assert cmd == ALLOWED_COMMANDS[TestFramework.GRADLE]
+
+    def test_unknown_when_no_config(self, tmp_path):
+        """Framework: UNKNOWN returned and command list is empty when nothing matches."""
+        ws = _make_workspace(tmp_path, **{"README.md": "# Hello"})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert fw == TestFramework.UNKNOWN
+        assert cmd == []
+
+    def test_non_existent_workspace_returns_unknown(self, tmp_path):
+        """Framework: UNKNOWN returned gracefully for non-existent workspace."""
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(tmp_path / "does_not_exist")
+        assert fw == TestFramework.UNKNOWN
+        assert cmd == []
+
+
+# ===========================================================================
+# SECTION 2 — Allowlist Enforcement
+# ===========================================================================
+
+
+class TestCommandAllowlist:
+    """Commands returned by TestCommandDetector always come from the allowlist."""
+
+    def test_all_returned_commands_are_allowlisted(self, tmp_path):
+        """Allowlist: each detected command matches the pre-defined ALLOWED_COMMANDS entry."""
+        setups = {
+            "pytest.ini": "[pytest]\n",
+            # npm would override pytest, but we test each separately
+        }
+        ws = _make_workspace(tmp_path, **setups)
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        assert cmd == ALLOWED_COMMANDS.get(fw, [])
+
+    def test_no_shell_interpolation_in_commands(self):
+        """Allowlist: no command contains shell metacharacters or user-data interpolation."""
+        dangerous_chars = {";", "|", "&", "`", "$", "(", ")"}
+        for fw, cmd in ALLOWED_COMMANDS.items():
+            for token in cmd:
+                for ch in dangerous_chars:
+                    assert ch not in token, (
+                        f"Shell metacharacter '{ch}' found in allowlisted command for {fw}: {cmd}"
+                    )
+
+    def test_package_json_without_test_script_not_detected(self, tmp_path):
+        """Allowlist: package.json without 'test' in scripts does NOT trigger npm detection."""
+        pkg = json.dumps({"name": "my-app", "scripts": {"start": "node index.js"}})
+        ws = _make_workspace(tmp_path, **{"package.json": pkg})
+        detector = TestCommandDetector()
+        fw, cmd = detector.detect(ws)
+        # Should not be npm_test; might be UNKNOWN
+        assert fw != TestFramework.NPM_TEST
+
+
+# ===========================================================================
+# SECTION 3 — SandboxManager Docker Unavailability
+# ===========================================================================
+
+
+class TestSandboxManagerUnavailable:
+    """SandboxManager raises SandboxUnavailableError when Docker is unavailable."""
+
+    def test_docker_import_error_raises_sandbox_unavailable(self):
+        """Sandbox: ImportError for docker package → SandboxUnavailableError."""
+        with patch.dict("sys.modules", {"docker": None}):
+            with pytest.raises(SandboxUnavailableError, match="docker"):
+                SandboxManager()
+
+    def test_docker_daemon_unreachable_raises_sandbox_unavailable(self):
+        """Sandbox: docker.from_env() failure → SandboxUnavailableError."""
+        mock_docker = MagicMock()
+        mock_docker.from_env.side_effect = Exception("Cannot connect to Docker daemon")
+        with patch.dict("sys.modules", {"docker": mock_docker, "docker.errors": MagicMock()}):
+            with pytest.raises(SandboxUnavailableError, match="unreachable"):
+                SandboxManager()
+
+    def test_sandbox_unavailable_error_is_exception(self):
+        """Sandbox: SandboxUnavailableError is a proper Exception subclass."""
+        err = SandboxUnavailableError("Docker is down")
+        assert isinstance(err, Exception)
+        assert "Docker is down" in str(err)
+
+
+# ===========================================================================
+# SECTION 4 — SandboxManager Container Config (mocked Docker)
+# ===========================================================================
+
+
+class TestSandboxManagerConfig:
+    """SandboxManager enforces security constraints at the container API level."""
+
+    def _make_mock_docker(self):
+        """Return a MagicMock docker client where containers.run() returns a mock container."""
+        mock_docker_mod = MagicMock()
+        mock_client = MagicMock()
+        mock_docker_mod.from_env.return_value = mock_client
+        mock_client.ping.return_value = True
+
+        mock_container = MagicMock()
+        mock_container.wait.return_value = {"StatusCode": 0}
+        mock_container.logs.return_value = b"1 passed in 0.1s"
+        mock_client.containers.run.return_value = mock_container
+        mock_client.images.get.return_value = MagicMock()
+
+        mock_errors = MagicMock()
+        mock_errors.ImageNotFound = type("ImageNotFound", (Exception,), {})
+        mock_errors.DockerException = type("DockerException", (Exception,), {})
+        mock_docker_mod.errors = mock_errors
+
+        return mock_docker_mod, mock_client, mock_container
+
+    def test_network_disabled_in_container_config(self, tmp_path):
+        """Sandbox: network_disabled=True is passed to containers.run()."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        assert call_kwargs.get("network_disabled") is True
+
+    def test_non_root_user_in_container_config(self, tmp_path):
+        """Sandbox: user='65534:65534' (nobody) is enforced."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        assert call_kwargs.get("user") == "65534:65534"
+
+    def test_resource_limits_in_container_config(self, tmp_path):
+        """Sandbox: mem_limit, cpu_quota, and pids_limit are set."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        assert call_kwargs.get("mem_limit") == "512m"
+        assert call_kwargs.get("cpu_quota") == 50_000
+        assert call_kwargs.get("pids_limit") == 64
+
+    def test_cap_drop_all_in_container_config(self, tmp_path):
+        """Sandbox: cap_drop=['ALL'] drops all Linux capabilities."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        assert "ALL" in call_kwargs.get("cap_drop", [])
+
+    def test_no_host_env_vars_forwarded(self, tmp_path):
+        """Sandbox: environment dict is empty — no host secrets forwarded."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        env = call_kwargs.get("environment", {})
+        assert env == {}
+
+    def test_container_removed_after_exception(self, tmp_path):
+        """Sandbox: container.remove(force=True) is called even when container.wait() raises."""
+        mock_docker_mod, mock_client, mock_container = self._make_mock_docker()
+        mock_container.wait.side_effect = Exception("simulated timeout")
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            result = mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=1)
+        mock_container.remove.assert_called_once_with(force=True)
+        assert result.timed_out is True
+
+    def test_sandbox_timeout_flag_returned(self, tmp_path):
+        """Sandbox: timed_out=True in SandboxResult when container.wait() times out."""
+        mock_docker_mod, mock_client, mock_container = self._make_mock_docker()
+        mock_container.wait.side_effect = Exception("Read timeout")
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            result = mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=1)
+        assert result.timed_out is True
+
+
+# ===========================================================================
+# SECTION 5 — ResultAnalyzer Parsing
+# ===========================================================================
+
+
+class TestResultAnalyzer:
+    """ResultAnalyzer correctly parses test runner output."""
+
+    analyzer = ResultAnalyzer()
+
+    def test_pytest_full_summary_parsed(self):
+        """ResultAnalyzer: pytest '5 passed, 1 failed, 2 skipped' parsed correctly."""
+        stdout = "============ 5 passed, 1 failed, 2 skipped in 0.12s ============"
+        result = self.analyzer.analyze(TestFramework.PYTEST, stdout, "", 1)
+        assert result.is_complete
+        assert result.passed == 5
+        assert result.failed == 1
+        assert result.skipped == 2
+
+    def test_pytest_all_passed_parsed(self):
+        """ResultAnalyzer: pytest '3 passed' (no failures) parsed correctly."""
+        stdout = "====== 3 passed in 0.08s ======"
+        result = self.analyzer.analyze(TestFramework.PYTEST, stdout, "", 0)
+        assert result.is_complete
+        assert result.passed == 3
+        assert result.failed == 0
+
+    def test_pytest_errors_only_parsed(self):
+        """ResultAnalyzer: pytest collection error 'ERROR collecting' handled."""
+        stdout = "====== 2 errors in 0.05s ======"
+        result = self.analyzer.analyze(TestFramework.PYTEST, stdout, "", 1)
+        assert result.is_complete
+        assert result.errors == 2
+
+    def test_unittest_ok_parsed(self):
+        """ResultAnalyzer: unittest 'Ran 4 tests ... OK' parsed as 4 passed."""
+        stdout = "Ran 4 tests in 0.001s\n\nOK"
+        result = self.analyzer.analyze(TestFramework.UNITTEST, stdout, "", 0)
+        assert result.is_complete
+        assert result.passed == 4
+        assert result.failed == 0
+
+    def test_unittest_failures_parsed(self):
+        """ResultAnalyzer: unittest 'Ran 4 tests ... FAILED (failures=2)' parsed."""
+        stdout = "Ran 4 tests in 0.001s\n\nFAILED (failures=2, errors=1)"
+        result = self.analyzer.analyze(TestFramework.UNITTEST, stdout, "", 1)
+        assert result.is_complete
+        assert result.failed == 2
+        assert result.errors == 1
+        assert result.passed == 1  # 4 - 2 - 1 = 1
+
+    def test_maven_summary_parsed(self):
+        """ResultAnalyzer: Maven 'Tests run: 10, Failures: 2, Errors: 1, Skipped: 1' parsed."""
+        stdout = "[INFO] Tests run: 10, Failures: 2, Errors: 1, Skipped: 1"
+        result = self.analyzer.analyze(TestFramework.MAVEN, stdout, "", 1)
+        assert result.is_complete
+        assert result.passed == 6  # 10 - 2 - 1 - 1
+        assert result.failed == 2
+        assert result.errors == 1
+        assert result.skipped == 1
+
+    def test_unparseable_output_returns_incomplete(self):
+        """ResultAnalyzer: garbled/empty output → is_complete=False, all counts zero."""
+        stdout = "Something went wrong; binary output: \x00\x01\x02"
+        result = self.analyzer.analyze(TestFramework.PYTEST, stdout, "", 1)
+        assert not result.is_complete
+        assert result.passed == 0
+        assert result.failed == 0
+
+    def test_unknown_framework_returns_incomplete(self):
+        """ResultAnalyzer: UNKNOWN framework → is_complete=False."""
+        result = self.analyzer.analyze(TestFramework.UNKNOWN, "some output", "", 0)
+        assert not result.is_complete
+
+    def test_ansi_escape_codes_stripped(self):
+        """ResultAnalyzer: ANSI codes in output do not break regex matching."""
+        stdout = "\x1b[32m5 passed\x1b[0m in 0.12s"
+        result = self.analyzer.analyze(TestFramework.PYTEST, stdout, "", 0)
+        assert result.is_complete
+        assert result.passed == 5
+
+
+# ===========================================================================
+# SECTION 6 — QualityGate Decision Rules
+# ===========================================================================
+
+
+class TestQualityGate:
+    """QualityGate.evaluate() applies correct decision rules."""
+
+    gate = QualityGate()
+
+    def _parsed(self, **kwargs) -> ParsedTestResult:
+        defaults = dict(passed=0, failed=0, errors=0, skipped=0, is_complete=True)
+        defaults.update(kwargs)
+        return ParsedTestResult(**defaults)
+
+    def test_passed_decision_on_good_evidence(self):
+        """QualityGate: PASSED when exit_code=0, passed>0, failed=0, errors=0, is_complete."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=5),
+            exit_code=0,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.PASSED
+
+    def test_failed_decision_on_nonzero_exit(self):
+        """QualityGate: FAILED when exit_code != 0 regardless of parsed counts."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=5),
+            exit_code=1,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.FAILED
+
+    def test_failed_decision_on_parsed_failures(self):
+        """QualityGate: FAILED when parsed.failed > 0."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=3, failed=2),
+            exit_code=1,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.FAILED
+
+    def test_blocked_decision_when_sandbox_unavailable(self):
+        """QualityGate: BLOCKED when sandbox_blocked=True (highest priority)."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=5),
+            exit_code=None,
+            sandbox_blocked=True,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.BLOCKED
+
+    def test_incomplete_when_not_parsed(self):
+        """QualityGate: INCOMPLETE when is_complete=False."""
+        result = self.gate.evaluate(
+            parsed=ParsedTestResult(is_complete=False),
+            exit_code=0,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.INCOMPLETE
+
+    def test_incomplete_when_zero_passed_zero_failed(self):
+        """QualityGate: INCOMPLETE when exit=0 but parsed shows 0 passed, 0 failed."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=0, failed=0),
+            exit_code=0,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.INCOMPLETE
+
+    def test_blocked_takes_priority_over_failed(self):
+        """QualityGate: BLOCKED takes priority over all other conditions."""
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=0, failed=10, errors=5),
+            exit_code=2,
+            sandbox_blocked=True,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.BLOCKED
+
+
+# ===========================================================================
+# SECTION 7 — TestRunnerAgent eligibility and duplicate guard
+# ===========================================================================
+
+
+class TestRunnerAgentEligibility:
+    """TestRunnerAgent enforces execution eligibility and duplicate prevention."""
+
+    def _make_runner(self, tmp_path: Path):
+        from app.agents.test_runner_agent import TestRunnerAgent, ValidationError
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        mock_llm = MagicMock()
+        mock_llm.generate_response.return_value = "Test explanation"
+        runner = TestRunnerAgent(settings=settings, llm_service=mock_llm)
+        return runner, ValidationError
+
+    def test_failed_execution_status_rejected(self, tmp_path):
+        """TestRunnerAgent: FAILED execution status raises ValidationError."""
+        repo_id = "repo-001"
+        exec_id = str(uuid.uuid4())
+        _make_execution_state(tmp_path, repo_id, exec_id, "FAILED")
+
+        runner, ValidationError = self._make_runner(tmp_path)
+        with pytest.raises(ValidationError, match="not eligible"):
+            runner.run_validation(repo_id, exec_id)
+
+    def test_pending_execution_status_rejected(self, tmp_path):
+        """TestRunnerAgent: PENDING execution status raises ValidationError."""
+        repo_id = "repo-002"
+        exec_id = str(uuid.uuid4())
+        _make_execution_state(tmp_path, repo_id, exec_id, "PENDING")
+
+        runner, ValidationError = self._make_runner(tmp_path)
+        with pytest.raises(ValidationError, match="not eligible"):
+            runner.run_validation(repo_id, exec_id)
+
+    def test_missing_execution_raises_file_not_found(self, tmp_path):
+        """TestRunnerAgent: missing execution workspace raises FileNotFoundError."""
+        repo_id = "repo-003"
+        (tmp_path / repo_id).mkdir(parents=True)
+
+        runner, _ = self._make_runner(tmp_path)
+        with pytest.raises(FileNotFoundError):
+            runner.run_validation(repo_id, "nonexistent-exec-id")
+
+    def test_duplicate_validation_rejected(self, tmp_path):
+        """TestRunnerAgent: second validation for same execution raises ValidationError."""
+        repo_id = "repo-004"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+
+        # Place a conftest.py so framework=PYTEST is detected
+        (exec_dir / "conftest.py").write_text("# fixtures", encoding="utf-8")
+
+        runner, ValidationError = self._make_runner(tmp_path)
+
+        # Mock sandbox to avoid real Docker
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            mock_sb = MagicMock()
+            MockSB.return_value = mock_sb
+            mock_result = MagicMock()
+            mock_result.exit_code = 0
+            mock_result.timed_out = False
+            mock_result.stdout = "1 passed in 0.1s"
+            mock_result.stderr = ""
+            mock_result.duration_seconds = 0.1
+            mock_result.docker_image = "python:3.11-slim"
+            mock_sb.run.return_value = mock_result
+
+            runner.run_validation(repo_id, exec_id)
+
+            with pytest.raises(ValidationError, match="already exists"):
+                runner.run_validation(repo_id, exec_id)
+
+
+# ===========================================================================
+# SECTION 8 — TestRunnerAgent persistence and retrieval
+# ===========================================================================
+
+
+class TestRunnerAgentPersistence:
+    """TestRunnerAgent persists records and retrieval methods work correctly."""
+
+    def _make_runner(self, tmp_path: Path):
+        from app.agents.test_runner_agent import TestRunnerAgent
+
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        mock_llm = MagicMock()
+        mock_llm.generate_response.return_value = "Test explanation"
+        return TestRunnerAgent(settings=settings, llm_service=mock_llm)
+
+    def test_validation_record_persisted_to_disk(self, tmp_path):
+        """TestRunnerAgent: ValidationRecord is written to disk after run."""
+        repo_id = "repo-persist-01"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+
+        runner = self._make_runner(tmp_path)
+
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            mock_sb = MagicMock()
+            MockSB.return_value = mock_sb
+            mock_result = MagicMock()
+            mock_result.exit_code = 0
+            mock_result.timed_out = False
+            mock_result.stdout = "3 passed in 0.5s"
+            mock_result.stderr = ""
+            mock_result.duration_seconds = 0.5
+            mock_result.docker_image = "python:3.11-slim"
+            mock_sb.run.return_value = mock_result
+
+            record = runner.run_validation(repo_id, exec_id)
+
+        validations_dir = tmp_path / repo_id / "validations"
+        assert validations_dir.is_dir()
+        record_files = list(validations_dir.glob("*.json"))
+        assert len(record_files) == 1
+        saved = json.loads(record_files[0].read_text())
+        assert saved["execution_id"] == exec_id
+
+    def test_get_validation_by_id_returns_record(self, tmp_path):
+        """TestRunnerAgent: get_validation() returns the persisted record by validation_id."""
+        repo_id = "repo-persist-02"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+
+        runner = self._make_runner(tmp_path)
+
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            mock_sb = MagicMock()
+            MockSB.return_value = mock_sb
+            mock_result = MagicMock()
+            mock_result.exit_code = 0
+            mock_result.timed_out = False
+            mock_result.stdout = "2 passed in 0.2s"
+            mock_result.stderr = ""
+            mock_result.duration_seconds = 0.2
+            mock_result.docker_image = "python:3.11-slim"
+            mock_sb.run.return_value = mock_result
+
+            record = runner.run_validation(repo_id, exec_id)
+
+        retrieved = runner.get_validation(repo_id, record.validation_id)
+        assert retrieved.validation_id == record.validation_id
+        assert retrieved.execution_id == exec_id
+
+    def test_get_report_for_execution_returns_record(self, tmp_path):
+        """TestRunnerAgent: get_report_for_execution() finds record by execution_id."""
+        repo_id = "repo-persist-03"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+
+        runner = self._make_runner(tmp_path)
+
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            mock_sb = MagicMock()
+            MockSB.return_value = mock_sb
+            mock_result = MagicMock()
+            mock_result.exit_code = 0
+            mock_result.timed_out = False
+            mock_result.stdout = "1 passed in 0.1s"
+            mock_result.stderr = ""
+            mock_result.duration_seconds = 0.1
+            mock_result.docker_image = "python:3.11-slim"
+            mock_sb.run.return_value = mock_result
+
+            original_record = runner.run_validation(repo_id, exec_id)
+
+        report = runner.get_report_for_execution(repo_id, exec_id)
+        assert report.execution_id == exec_id
+        assert report.validation_id == original_record.validation_id
+
+    def test_get_validation_missing_raises_file_not_found(self, tmp_path):
+        """TestRunnerAgent: get_validation() raises FileNotFoundError for unknown ID."""
+        repo_id = "repo-persist-04"
+        (tmp_path / repo_id).mkdir(parents=True)
+        runner = self._make_runner(tmp_path)
+        with pytest.raises(FileNotFoundError):
+            runner.get_validation(repo_id, "nonexistent-validation-id")
+
+    def test_blocked_decision_when_docker_unavailable(self, tmp_path):
+        """TestRunnerAgent: BLOCKED returned when SandboxUnavailableError is raised."""
+        repo_id = "repo-persist-05"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+        (exec_dir / "conftest.py").write_text("# fixtures", encoding="utf-8")
+
+        runner = self._make_runner(tmp_path)
+
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            MockSB.side_effect = SandboxUnavailableError("Docker not running")
+            record = runner.run_validation(repo_id, exec_id)
+
+        assert record.quality_gate_decision == QualityGateDecision.BLOCKED
+        assert record.blocked_reason is not None
+
+    def test_incomplete_decision_when_no_framework_detected(self, tmp_path):
+        """TestRunnerAgent: INCOMPLETE when execution workspace has no test framework."""
+        repo_id = "repo-persist-06"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+        # Only a README — no test framework
+        (exec_dir / "README.md").write_text("# Hello", encoding="utf-8")
+
+        runner = self._make_runner(tmp_path)
+        record = runner.run_validation(repo_id, exec_id)
+        assert record.quality_gate_decision == QualityGateDecision.INCOMPLETE
+
+
+# ===========================================================================
+# SECTION 9 — API endpoint integration tests
+# ===========================================================================
+
+
+class TestValidationAPIEndpoints:
+    """FastAPI TestClient integration tests for /api/validation routes."""
+
+    @pytest.fixture
+    def client(self):
+        from app.main import app
+        return TestClient(app)
+
+    def test_run_validation_returns_400_for_ineligible_execution(self, tmp_path, client):
+        """API: POST /run returns 400 when execution status is FAILED."""
+        from app.agents.test_runner_agent import get_validation_runner, ValidationError, TestRunnerAgent
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        mock_llm = MagicMock()
+        runner = TestRunnerAgent(settings=settings, llm_service=mock_llm)
+
+        repo_id = "api-repo-01"
+        exec_id = str(uuid.uuid4())
+        _make_execution_state(tmp_path, repo_id, exec_id, "FAILED")
+
+        from app.main import app
+        app.dependency_overrides[get_validation_runner] = lambda: runner
+        try:
+            resp = client.post(f"/api/validation/{repo_id}/{exec_id}/run")
+            assert resp.status_code == 400
+            assert "not eligible" in resp.json()["detail"].lower()
+        finally:
+            app.dependency_overrides.pop(get_validation_runner, None)
+
+    def test_get_validation_report_returns_404_for_missing_execution(self, tmp_path, client):
+        """API: GET /report returns 404 when no validation exists for execution."""
+        from app.agents.test_runner_agent import get_validation_runner, TestRunnerAgent
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        runner = TestRunnerAgent(settings=settings, llm_service=MagicMock())
+
+        repo_id = "api-repo-02"
+        (tmp_path / repo_id).mkdir(parents=True)
+
+        from app.main import app
+        app.dependency_overrides[get_validation_runner] = lambda: runner
+        try:
+            resp = client.get(f"/api/validation/{repo_id}/nonexistent-exec/report")
+            assert resp.status_code == 404
+        finally:
+            app.dependency_overrides.pop(get_validation_runner, None)
+
+    def test_get_validation_status_returns_404_for_missing_id(self, tmp_path, client):
+        """API: GET /{validation_id} returns 404 when record does not exist."""
+        from app.agents.test_runner_agent import get_validation_runner, TestRunnerAgent
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        runner = TestRunnerAgent(settings=settings, llm_service=MagicMock())
+
+        repo_id = "api-repo-03"
+        (tmp_path / repo_id).mkdir(parents=True)
+
+        from app.main import app
+        app.dependency_overrides[get_validation_runner] = lambda: runner
+        try:
+            resp = client.get(f"/api/validation/{repo_id}/nonexistent-validation-id")
+            assert resp.status_code == 404
+        finally:
+            app.dependency_overrides.pop(get_validation_runner, None)
+
+    def test_run_validation_blocked_decision_returns_202(self, tmp_path, client):
+        """API: POST /run returns 202 (not 503) with BLOCKED decision when Docker unavailable."""
+        from app.agents.test_runner_agent import get_validation_runner, TestRunnerAgent
+        from app.core.config import Settings
+
+        settings = Settings(
+            GROQ_API_KEY="gsk_mock_test_key_1234567890abcdef",
+            GROQ_MODEL="openai/gpt-oss-120b",
+            ENVIRONMENT="testing",
+            WORKSPACE_DIR=str(tmp_path),
+        )
+        runner = TestRunnerAgent(settings=settings, llm_service=MagicMock())
+
+        repo_id = "api-repo-04"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "COMPLETED")
+        (exec_dir / "conftest.py").write_text("# fixtures", encoding="utf-8")
+
+        from app.main import app
+        app.dependency_overrides[get_validation_runner] = lambda: runner
+        try:
+            with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+                MockSB.side_effect = SandboxUnavailableError("Docker not running")
+                resp = client.post(f"/api/validation/{repo_id}/{exec_id}/run")
+            assert resp.status_code == 202
+            body = resp.json()
+            assert body["quality_gate_decision"] == "BLOCKED"
+        finally:
+            app.dependency_overrides.pop(get_validation_runner, None)

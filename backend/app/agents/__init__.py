@@ -10,6 +10,10 @@ Contains specialized autonomous agents coordinating software engineering tasks:
 - PatchValidator: Path-safe patch validation before filesystem writes (Day 5).
 - RollbackManager: Pre-execution snapshot management and restore (Day 5).
 - CodeExecutorAgent: Safe isolated patch application and lifecycle management (Day 5).
+- TestCommandDetector: Test framework detection and allowlisted command selection (Day 6).
+- ResultAnalyzer: Sandbox output parsing and test count extraction (Day 6).
+- QualityGate: Deterministic quality gate evaluation (Day 6).
+- TestRunnerAgent: Full validation pipeline orchestration (Day 6).
 """
 
 from app.agents.code_analyst_agent import CodeAnalystAgent
@@ -21,6 +25,10 @@ from app.agents.code_generation_agent import CodeGenerationAgent, get_code_gener
 from app.agents.patch_validator import PatchValidator
 from app.agents.rollback_manager import RollbackManager
 from app.agents.code_executor_agent import CodeExecutorAgent, get_code_executor_agent
+from app.agents.test_command_detector import TestCommandDetector
+from app.agents.result_analyzer import ResultAnalyzer
+from app.agents.quality_gate import QualityGate
+from app.agents.test_runner_agent import TestRunnerAgent, get_validation_runner
 
 __all__ = [
     "SupervisorAgent",
@@ -35,5 +43,10 @@ __all__ = [
     "RollbackManager",
     "CodeExecutorAgent",
     "get_code_executor_agent",
+    "TestCommandDetector",
+    "ResultAnalyzer",
+    "QualityGate",
+    "TestRunnerAgent",
+    "get_validation_runner",
 ]
 

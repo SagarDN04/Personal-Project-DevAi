@@ -5,6 +5,7 @@ from app.api.routes.repository_routes import router as repository_router
 from app.api.routes.code_intelligence_routes import router as code_intelligence_router
 from app.api.routes.planning_routes import router as planning_router
 from app.api.routes.execution_routes import router as execution_router
+from app.api.routes.validation_routes import router as validation_router
 
 __all__ = [
     "ai_router",
@@ -12,4 +13,5 @@ __all__ = [
     "code_intelligence_router",
     "planning_router",
     "execution_router",
+    "validation_router",
 ]

@@ -39,6 +39,16 @@ from app.schemas.execution_schema import (
     ExecutionStatusResponse,
     RollbackResponse,
 )
+from app.schemas.validation_schema import (
+    TestFramework,
+    QualityGateDecision,
+    ParsedTestResult,
+    ValidationRequest,
+    ValidationRecord,
+    ValidationResponse,
+    ValidationStatusResponse,
+    ValidationReportResponse,
+)
 
 __all__ = [
     "ChatRequest",
@@ -77,4 +87,12 @@ __all__ = [
     "ExecutionResponse",
     "ExecutionStatusResponse",
     "RollbackResponse",
+    "TestFramework",
+    "QualityGateDecision",
+    "ParsedTestResult",
+    "ValidationRequest",
+    "ValidationRecord",
+    "ValidationResponse",
+    "ValidationStatusResponse",
+    "ValidationReportResponse",
 ]
