@@ -4,7 +4,6 @@ import type {
   ChatRequest,
   ChatResponse,
   RepositoryAnalysisResponse,
-  RepositoryInfoResponse,
   CodebaseIndexResponse,
   ExecutionPlanResponse,
   PlanApprovalResponse,
@@ -49,14 +48,19 @@ export const api = {
     return data
   },
 
-  getRepository: async (repoId: string): Promise<RepositoryInfoResponse> => {
-    const { data } = await apiClient.get<RepositoryInfoResponse>(`/api/repository/${repoId}`)
+  getRepository: async (repoId: string): Promise<RepositoryAnalysisResponse> => {
+    const { data } = await apiClient.get<RepositoryAnalysisResponse>(`/api/repository/${repoId}`)
     return data
   },
 
   // Code Intelligence
   getCodeIndex: async (repoId: string): Promise<CodebaseIndexResponse> => {
     const { data } = await apiClient.get<CodebaseIndexResponse>(`/api/repository/${repoId}/index`)
+    return data
+  },
+
+  generateCodeIndex: async (repoId: string): Promise<CodebaseIndexResponse> => {
+    const { data } = await apiClient.post<CodebaseIndexResponse>(`/api/repository/${repoId}/index`)
     return data
   },
 

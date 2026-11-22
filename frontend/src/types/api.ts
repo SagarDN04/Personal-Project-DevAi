@@ -53,18 +53,40 @@ export interface RepositoryInfoResponse {
   languages: string[]
   detected_languages?: string[]
   frameworks: string[]
+  important_files?: string[]
   status: string
   uploaded_at?: string
+}
+
+export interface FileIndexResponse {
+  file_path: string
+  language: string
+  size_bytes: number
+  line_count: number
+  file_hash: string
+  symbols?: string[]
+  functions?: any[]
+  classes?: any[]
+  imports?: any[]
+  parsing_status?: string
 }
 
 // --- Code Intelligence Types ---
 export interface CodebaseIndexResponse {
   repository_id: string
-  total_files: number
-  total_functions: number
-  total_classes: number
-  file_indexes: Record<string, any>
-  indexed_at: string
+  repository_name?: string
+  total_files?: number
+  total_files_indexed?: number
+  total_lines_of_code?: number
+  indexed_languages?: string[]
+  total_functions?: number
+  total_classes?: number
+  total_methods?: number
+  files?: FileIndexResponse[]
+  file_indexes?: Record<string, any>
+  summary?: string | null
+  created_at?: string
+  indexed_at?: string
 }
 
 // --- Planning Types ---
