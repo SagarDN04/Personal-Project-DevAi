@@ -253,6 +253,10 @@ class RollbackResponse(BaseModel):
         ...,
         description="ROLLED_BACK, PARTIAL_ROLLBACK, or ROLLBACK_FAILED.",
     )
+    status: Optional[str] = Field(
+        default=None,
+        description="Alias for rollback_status for backwards compatibility.",
+    )
     files_restored: List[str] = Field(
         default_factory=list,
         description="Relative paths of files restored to their pre-execution state.",

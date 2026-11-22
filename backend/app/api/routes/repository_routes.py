@@ -86,6 +86,9 @@ async def upload_repository(
 
         return RepositoryAnalysisResponse(**analysis_data)
 
+    except HTTPException:
+        raise
+
     except ValueError as exc:
         logger.warning("Validation error on repository upload '%s': %s", filename, exc)
         raise HTTPException(

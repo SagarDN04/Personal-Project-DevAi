@@ -389,6 +389,7 @@ class CodeExecutorAgent:
             plan_id=response.plan_id,
             repository_id=repository_id,
             rollback_status=rollback_status,
+            status=rollback_status,
             files_restored=result["files_restored"],
             files_removed=result["files_removed"],
             errors=result["errors"],

@@ -64,6 +64,21 @@ class CodeGenerationAgent:
         workspace_path: str,
         indexed_file_contents: Optional[dict] = None,
     ) -> List[CodeChange]:
+        """Generate code changes for a single planned task (delegates to generate_task_changes)."""
+        return self.generate_task_changes(
+            task=task,
+            repo_context=repo_context,
+            workspace_path=workspace_path,
+            indexed_file_contents=indexed_file_contents,
+        )
+
+    def generate_task_changes(
+        self,
+        task: PlannedTask,
+        repo_context: RepositoryContext,
+        workspace_path: str,
+        indexed_file_contents: Optional[dict] = None,
+    ) -> List[CodeChange]:
         """Generate code changes for a single planned task.
 
         Args:
