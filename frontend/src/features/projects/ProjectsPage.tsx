@@ -63,7 +63,7 @@ export const ProjectsPage: React.FC = () => {
     onSuccess: (data) => {
       addToast({
         title: 'Repository Ingested & Analyzed',
-        message: `Indexed ${data.file_count} files for ${data.name}.`,
+        message: `Indexed ${data.file_count} files for ${data.repository_name || data.name || 'repository'}.`,
         type: 'success',
       })
       setIsUploadModalOpen(false)

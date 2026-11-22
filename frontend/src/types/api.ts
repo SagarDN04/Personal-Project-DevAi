@@ -20,32 +20,41 @@ export interface ChatRequest {
 
 export interface ChatResponse {
   response: string
-  model: string
-  timestamp: string
+  model?: string
+  timestamp?: string
 }
 
 // --- Repository Types ---
 export interface RepositoryAnalysisResponse {
   repository_id: string
-  name: string
+  repository_name: string
+  name?: string
   status: string
-  detected_languages: string[]
+  languages: string[]
+  detected_languages?: string[]
   frameworks: string[]
+  important_files?: string[]
   file_count: number
-  total_size_bytes: number
-  file_tree: Record<string, any>
-  summary: string
-  uploaded_at: string
+  directory_count?: number
+  file_tree?: string | Record<string, any> | null
+  summary?: string | null
+  project_overview?: Record<string, any> | null
+  total_size_bytes?: number
+  uploaded_at?: string
 }
 
 export interface RepositoryInfoResponse {
   repository_id: string
-  name: string
+  repository_name: string
+  name?: string
+  exists?: boolean
   file_count: number
-  total_size_bytes: number
-  detected_languages: string[]
+  total_size_bytes?: number
+  languages: string[]
+  detected_languages?: string[]
   frameworks: string[]
-  uploaded_at: string
+  status: string
+  uploaded_at?: string
 }
 
 // --- Code Intelligence Types ---
@@ -59,37 +68,69 @@ export interface CodebaseIndexResponse {
 }
 
 // --- Planning Types ---
+export interface PlanningRequest {
+  request: string
+  constraints?: string[]
+}
+
 export interface PlannedTask {
   task_id: string
   title: string
   description: string
-  target_file: string
   assigned_agent: string
-  prerequisites: string[]
-  action_type: string
+  priority?: string
+  target_files?: string[]
+  target_file?: string
+  dependencies?: string[]
+  prerequisites?: string[]
+  estimated_complexity?: string
+  expected_outcome?: string
+  validation_criteria?: string[]
+  action_type?: string
+}
+
+export interface RequestClassification {
+  request_type?: string
+  category?: string
+  summary: string
+  target_components?: string[]
+  confidence?: number
+}
+
+export interface RiskItem {
+  risk_id?: string
+  risk_type?: string
+  category?: string
+  description: string
+  severity: string
+  affected_files?: string[]
+  suggested_mitigation?: string
+  mitigation?: string
+}
+
+export interface RiskAssessment {
+  overall_risk_level?: string
+  identified_risks?: RiskItem[]
+  testing_requirements?: string[]
+  security_precautions?: string[]
 }
 
 export interface ExecutionPlanResponse {
   plan_id: string
   repository_id: string
-  request_classification: {
-    category?: string
-    confidence?: number
-    summary?: string
-  }
+  user_request?: string
+  classification?: RequestClassification
+  request_classification?: RequestClassification
+  repository_analysis?: any
   initial_analysis?: any
   tasks: PlannedTask[]
-  risk_assessment?: {
-    overall_risk_level?: string
-    identified_risks?: Array<{
-      risk_type: string
-      severity: string
-      description: string
-      mitigation?: string
-    }>
-  }
-  status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED'
+  execution_order?: string[][]
+  risk_assessment?: RiskAssessment
+  approval_status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED'
+  status?: string
   created_at: string
+  approved_at?: string | null
+  approval_notes?: string | null
 }
 
 export interface PlanApprovalResponse {
@@ -101,25 +142,39 @@ export interface PlanApprovalResponse {
 }
 
 // --- Execution Types ---
+export interface TaskExecutionResult {
+  task_id: string
+  task_title?: string
+  status: string
+  changes_applied?: string[]
+  error_message?: string
+}
+
 export interface ExecutionResponse {
   execution_id: string
   plan_id: string
   repository_id: string
-  status: 'PENDING' | 'GENERATING' | 'VALIDATING' | 'APPLYING' | 'COMPLETED' | 'FAILED' | 'PARTIALLY_COMPLETED' | 'ROLLING_BACK' | 'ROLLED_BACK'
-  task_results: Array<{
-    task_id: string
-    task_title?: string
-    status: string
-    changes_applied: string[]
-    error_message?: string
-  }>
+  status:
+    | 'PENDING'
+    | 'GENERATING'
+    | 'VALIDATING'
+    | 'APPLYING'
+    | 'COMPLETED'
+    | 'FAILED'
+    | 'PARTIALLY_COMPLETED'
+    | 'ROLLING_BACK'
+    | 'ROLLED_BACK'
+  task_results?: TaskExecutionResult[]
   files_created: string[]
   files_modified: string[]
   files_deleted: string[]
   total_tasks: number
   completed_tasks: number
   failed_tasks: number
+  skipped_tasks?: number
+  duration_seconds?: number
   error_message?: string
+  rollback_available?: boolean
   started_at?: string
   completed_at?: string
 }
@@ -130,6 +185,7 @@ export interface ParsedTestResult {
   failed: number
   errors: number
   skipped: number
+  total?: number
   is_complete: boolean
 }
 
@@ -138,14 +194,16 @@ export interface ValidationResponse {
   repository_id: string
   execution_id: string
   quality_gate_decision: 'PASSED' | 'FAILED' | 'BLOCKED' | 'INCOMPLETE'
-  framework: string
+  decision?: 'PASSED' | 'FAILED' | 'BLOCKED' | 'INCOMPLETE'
+  framework: 'pytest' | 'unittest' | 'npm_test' | 'maven' | 'gradle' | 'unknown' | string
   parsed_result: ParsedTestResult
-  execution_status: string
-  execution_scope: string
+  test_results?: ParsedTestResult
+  execution_status?: string
+  execution_scope?: string
   duration_seconds?: number
   created_at: string
   completed_at?: string
-  message: string
+  message?: string
   llm_explanation?: string
   blocked_reason?: string
 }

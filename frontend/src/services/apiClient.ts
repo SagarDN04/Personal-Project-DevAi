@@ -56,14 +56,19 @@ export const api = {
 
   // Code Intelligence
   getCodeIndex: async (repoId: string): Promise<CodebaseIndexResponse> => {
-    const { data } = await apiClient.get<CodebaseIndexResponse>(`/api/code/index/${repoId}`)
+    const { data } = await apiClient.get<CodebaseIndexResponse>(`/api/repository/${repoId}/index`)
     return data
   },
 
   // Planning
-  generatePlan: async (repoId: string, userRequest: string): Promise<ExecutionPlanResponse> => {
+  generatePlan: async (
+    repoId: string,
+    userRequest: string,
+    constraints: string[] = []
+  ): Promise<ExecutionPlanResponse> => {
     const { data } = await apiClient.post<ExecutionPlanResponse>(`/api/planning/${repoId}/plan`, {
-      user_request: userRequest,
+      request: userRequest,
+      constraints,
     })
     return data
   },
@@ -102,6 +107,11 @@ export const api = {
     return data
   },
 
+  rollbackExecution: async (repoId: string, execId: string): Promise<any> => {
+    const { data } = await apiClient.post(`/api/execution/${repoId}/${execId}/rollback`)
+    return data
+  },
+
   // Validation / Quality Gate
   runValidation: async (
     repoId: string,
@@ -111,6 +121,13 @@ export const api = {
     const { data } = await apiClient.post<ValidationResponse>(
       `/api/validation/${repoId}/${execId}/run`,
       { run_notes: notes }
+    )
+    return data
+  },
+
+  getValidationReport: async (repoId: string, execId: string): Promise<ValidationResponse> => {
+    const { data } = await apiClient.get<ValidationResponse>(
+      `/api/validation/${repoId}/${execId}/report`
     )
     return data
   },
