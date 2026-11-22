@@ -34,13 +34,13 @@ ALLOWED_COMMANDS: dict[TestFramework, List[str]] = {
     TestFramework.GRADLE: ["gradle", "test", "--console=plain"],
 }
 
-# Docker image to use for each framework
+# Docker image to use for each framework (pinned immutable versions)
 FRAMEWORK_IMAGES: dict[TestFramework, str] = {
-    TestFramework.PYTEST: "python:3.11-slim",
-    TestFramework.UNITTEST: "python:3.11-slim",
-    TestFramework.NPM_TEST: "node:20-slim",
-    TestFramework.MAVEN: "maven:3.9-eclipse-temurin-21-alpine",
-    TestFramework.GRADLE: "gradle:8-jdk21-alpine",
+    TestFramework.PYTEST: "python:3.11.9-slim",
+    TestFramework.UNITTEST: "python:3.11.9-slim",
+    TestFramework.NPM_TEST: "node:20.15.0-slim",
+    TestFramework.MAVEN: "maven:3.9.8-eclipse-temurin-21-alpine",
+    TestFramework.GRADLE: "gradle:8.8-jdk21-alpine",
     TestFramework.UNKNOWN: "",
 }
 
@@ -183,3 +183,4 @@ class TestCommandDetector:
                     continue
         except OSError:
             return
+

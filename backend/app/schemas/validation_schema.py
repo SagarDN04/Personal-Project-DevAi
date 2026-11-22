@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from app.schemas.execution_schema import ExecutionStatus
+
 
 # ---------------------------------------------------------------------------
 # Enumerations
@@ -21,6 +23,8 @@ from pydantic import BaseModel, Field
 
 class TestFramework(str, Enum):
     """Supported test frameworks that DevPilot can detect and execute."""
+
+    __test__ = False
 
     PYTEST = "pytest"
     UNITTEST = "unittest"
@@ -147,6 +151,14 @@ class ValidationRecord(BaseModel):
     completed_at: Optional[str] = Field(
         None, description="ISO 8601 timestamp when validation finished."
     )
+    execution_status: ExecutionStatus = Field(
+        default=ExecutionStatus.COMPLETED,
+        description="Status of the execution run being validated (COMPLETED or PARTIALLY_COMPLETED).",
+    )
+    execution_scope: str = Field(
+        default="FULL",
+        description="FULL for completed executions, PARTIAL for partially completed executions.",
+    )
     docker_image: Optional[str] = Field(
         None, description="Docker image used for sandbox execution."
     )
@@ -170,6 +182,8 @@ class ValidationResponse(BaseModel):
     quality_gate_decision: QualityGateDecision
     framework: TestFramework
     parsed_result: ParsedTestResult
+    execution_status: ExecutionStatus = ExecutionStatus.COMPLETED
+    execution_scope: str = "FULL"
     duration_seconds: Optional[float] = None
     created_at: str
     completed_at: Optional[str] = None
@@ -186,6 +200,8 @@ class ValidationStatusResponse(BaseModel):
     execution_id: str
     quality_gate_decision: QualityGateDecision
     framework: TestFramework
+    execution_status: ExecutionStatus = ExecutionStatus.COMPLETED
+    execution_scope: str = "FULL"
     exit_code: Optional[int] = None
     timed_out: bool = False
     duration_seconds: Optional[float] = None
@@ -201,6 +217,8 @@ class ValidationReportResponse(BaseModel):
     execution_id: str
     framework: TestFramework
     command: List[str]
+    execution_status: ExecutionStatus = ExecutionStatus.COMPLETED
+    execution_scope: str = "FULL"
     exit_code: Optional[int] = None
     timed_out: bool = False
     stdout: str
@@ -214,3 +232,4 @@ class ValidationReportResponse(BaseModel):
     blocked_reason: Optional[str] = None
     created_at: str
     completed_at: Optional[str] = None
+

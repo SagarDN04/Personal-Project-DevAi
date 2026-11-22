@@ -110,6 +110,8 @@ class TestRunnerAgent:
         # --- Load execution state ---
         state = self._load_execution_state(execution_dir, execution_id)
         self._assert_eligible(state, execution_id)
+        execution_status = ExecutionStatus(state.get("status", ExecutionStatus.COMPLETED))
+        execution_scope = "PARTIAL" if execution_status == ExecutionStatus.PARTIALLY_COMPLETED else "FULL"
 
         # --- Duplicate guard ---
         with self._lock:
@@ -138,6 +140,8 @@ class TestRunnerAgent:
                 stderr="No recognised test framework found in execution workspace.",
                 parsed=ParsedTestResult(is_complete=False),
                 decision=QualityGateDecision.INCOMPLETE,
+                execution_status=execution_status,
+                execution_scope=execution_scope,
                 duration=None,
                 docker_image=None,
                 created_at=created_at,
@@ -186,6 +190,7 @@ class TestRunnerAgent:
             exit_code=exit_code,
             sandbox_blocked=sandbox_blocked,
             framework=framework,
+            execution_status=execution_status,
         )
 
         # --- LLM explanation (optional, post-decision, never influences decision) ---
@@ -211,6 +216,8 @@ class TestRunnerAgent:
             stderr=stderr,
             parsed=parsed,
             decision=decision,
+            execution_status=execution_status,
+            execution_scope=execution_scope,
             duration=duration,
             docker_image=docker_image,
             created_at=created_at,
@@ -361,6 +368,8 @@ class TestRunnerAgent:
         created_at: str,
         notes,
         blocked_reason,
+        execution_status: ExecutionStatus = ExecutionStatus.COMPLETED,
+        execution_scope: str = "FULL",
     ) -> ValidationRecord:
         # Truncate output to 50_000 chars to stay within record size limits
         _TRUNC = 50_000
@@ -376,6 +385,8 @@ class TestRunnerAgent:
             stderr=stderr[:_TRUNC],
             parsed_result=parsed,
             quality_gate_decision=decision,
+            execution_status=execution_status,
+            execution_scope=execution_scope,
             run_notes=notes,
             duration_seconds=duration,
             created_at=created_at,
@@ -400,3 +411,4 @@ def get_validation_runner() -> TestRunnerAgent:
             if _runner_instance is None:
                 _runner_instance = TestRunnerAgent()
     return _runner_instance
+

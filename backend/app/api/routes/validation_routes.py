@@ -52,16 +52,20 @@ def _record_to_response(record: ValidationRecord) -> ValidationResponse:
         quality_gate_decision=record.quality_gate_decision,
         framework=record.framework,
         parsed_result=record.parsed_result,
+        execution_status=record.execution_status,
+        execution_scope=record.execution_scope,
         duration_seconds=record.duration_seconds,
         created_at=record.created_at,
         completed_at=record.completed_at,
-        message=_decision_message(record.quality_gate_decision),
+        message=_decision_message(record.quality_gate_decision, record.execution_status),
         llm_explanation=record.llm_explanation,
         blocked_reason=record.blocked_reason,
     )
 
 
-def _decision_message(decision: QualityGateDecision) -> str:
+def _decision_message(decision: QualityGateDecision, execution_status=None) -> str:
+    if execution_status and getattr(execution_status, "value", execution_status) == "PARTIALLY_COMPLETED":
+        return "Quality gate incomplete — partial execution cannot be verified as fully successful."
     messages = {
         QualityGateDecision.PASSED: "Quality gate passed — all tests passed.",
         QualityGateDecision.FAILED: "Quality gate failed — test failures or errors detected.",
@@ -148,6 +152,8 @@ async def get_validation_status(
         execution_id=record.execution_id,
         quality_gate_decision=record.quality_gate_decision,
         framework=record.framework,
+        execution_status=record.execution_status,
+        execution_scope=record.execution_scope,
         exit_code=record.exit_code,
         timed_out=record.timed_out,
         duration_seconds=record.duration_seconds,
@@ -186,6 +192,8 @@ async def get_validation_report(
         execution_id=record.execution_id,
         framework=record.framework,
         command=record.command,
+        execution_status=record.execution_status,
+        execution_scope=record.execution_scope,
         exit_code=record.exit_code,
         timed_out=record.timed_out,
         stdout=record.stdout,
@@ -200,3 +208,4 @@ async def get_validation_report(
         created_at=record.created_at,
         completed_at=record.completed_at,
     )
+

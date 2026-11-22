@@ -133,9 +133,9 @@ class SandboxManager:
         import docker  # type: ignore[import]
         import docker.errors  # type: ignore[import]
 
-        image = FRAMEWORK_IMAGES.get(framework, "python:3.11-slim")
+        image = FRAMEWORK_IMAGES.get(framework, "python:3.11.9-slim")
         if not image:
-            image = "python:3.11-slim"
+            image = "python:3.11.9-slim"
 
         if not workspace_path.is_dir():
             raise SandboxUnavailableError(
@@ -144,6 +144,13 @@ class SandboxManager:
 
         # Resolve to absolute path and ensure it is within allowed bounds
         workspace_abs = str(workspace_path.resolve())
+
+        # Security invariant: Never allow mounting Docker sockets or sensitive system roots
+        lower_path = workspace_abs.lower()
+        if "docker.sock" in lower_path or "docker_engine" in lower_path or lower_path in ("/", "c:\\", "c:/"):
+            raise SandboxUnavailableError(
+                f"Security violation: path '{workspace_abs}' cannot be mounted into container."
+            )
 
         logger.info(
             "SandboxManager: running %s in image '%s' (timeout=%ds, workspace='%s').",
@@ -179,6 +186,7 @@ class SandboxManager:
                 "user": "65534:65534",             # nobody:nogroup — non-root
                 "read_only": True,                 # read-only root FS
                 "cap_drop": ["ALL"],               # drop all capabilities
+                "security_opt": ["no-new-privileges:true"],  # prevent privilege escalation
                 "privileged": False,
                 "mem_limit": "512m",               # 512 MiB memory cap
                 "cpu_quota": 50_000,               # 50 % of one CPU
@@ -280,3 +288,4 @@ class SandboxManager:
             suffix = b"\n[OUTPUT TRUNCATED]\n"
             raw = raw + suffix
         return raw.decode("utf-8", errors="replace")
+

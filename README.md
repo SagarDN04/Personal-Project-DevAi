@@ -729,41 +729,52 @@ TestRunnerAgent
 
 ### Supported Test Frameworks
 
-| Framework | Detection Signal | Docker Image | Command |
-|-----------|-----------------|--------------|---------|
-| **pytest** | `pytest.ini`, `conftest.py`, `pyproject.toml [tool.pytest.ini_options]`, `setup.cfg [tool:pytest]` | `python:3.11-slim` | `pytest --tb=short -v --no-header` |
-| **unittest** | `test*.py` files (fallback) | `python:3.11-slim` | `python -m unittest discover -v` |
-| **npm test** | `package.json` with `"test"` script | `node:20-slim` | `npm test -- --ci` |
-| **Maven** | `pom.xml` | `maven:3.9-eclipse-temurin-21-alpine` | `mvn test -B` |
-| **Gradle** | `build.gradle` or `build.gradle.kts` | `gradle:8-jdk21-alpine` | `gradle test --console=plain` |
+| Framework | Detection Signal | Pinned Immutable Docker Image | Command |
+|-----------|-----------------|-------------------------------|---------|
+| **pytest** | `pytest.ini`, `conftest.py`, `pyproject.toml [tool.pytest.ini_options]`, `setup.cfg [tool:pytest]` | `python:3.11.9-slim` | `pytest --tb=short -v --no-header` |
+| **unittest** | `test*.py` files (fallback) | `python:3.11.9-slim` | `python -m unittest discover -v` |
+| **npm test** | `package.json` with `"test"` script | `node:20.15.0-slim` | `npm test -- --ci` |
+| **Maven** | `pom.xml` | `maven:3.9.8-eclipse-temurin-21-alpine` | `mvn test -B` |
+| **Gradle** | `build.gradle` or `build.gradle.kts` | `gradle:8.8-jdk21-alpine` | `gradle test --console=plain` |
 
 ### Docker Security Configuration
 
 | Constraint | Value | Purpose |
 |-----------|-------|---------|
-| `network_disabled` | `True` | No internet access from test container |
-| `user` | `65534:65534` (nobody) | Non-root execution |
-| `privileged` | `False` | No host privilege escalation |
-| `cap_drop` | `["ALL"]` | All Linux capabilities dropped |
-| `mem_limit` | `512m` | Memory cap per container |
-| `cpu_quota` | `50000` (50 %) | CPU cap (half a core) |
-| `pids_limit` | `64` | Process count limit |
-| `read_only` | `True` | Root FS is read-only |
-| `environment` | `{}` | No host env vars forwarded |
-| Writable tmpfs | `/tmp`, `/.pytest_cache`, `/root/.cache` | Test runner temp directories only |
-| Container cleanup | `container.remove(force=True)` in `finally` | Always removed, even on exception |
+| `network_disabled` | `True` | Zero external network access (prevents exfiltration & remote exploits) |
+| `user` | `65534:65534` (nobody) | Strict non-root execution inside container |
+| `security_opt` | `["no-new-privileges:true"]` | Disallows setuid and privilege escalation |
+| `cap_drop` | `["ALL"]` | Drops all Linux capabilities (chown, dac_override, net_raw, etc.) |
+| Docker Socket Defense | Explicit path verification | Forbids any mount targeting `docker.sock` or host engine pipes |
+| `privileged` | `False` | No host privilege escalation or raw device access |
+| `mem_limit` | `512m` | Bounded memory consumption per test run |
+| `cpu_quota` | `50000` (50 %) | Bounded CPU allocation (half a core) |
+| `pids_limit` | `64` | Process ceiling to prevent fork bombs |
+| `read_only` | `True` | Root filesystem mounted read-only |
+| Output Cap | 1 MiB hard ceiling | Truncates stdout/stderr to prevent memory exhaustion |
+| `environment` | `{}` | Host environment variables, secrets, and API keys are NEVER forwarded |
+| Writable tmpfs | `/tmp:size=64m,exec`, `/.pytest_cache:size=16m`, `/root/.cache:size=16m` | Temporary ephemeral caches only |
+| Container cleanup | `container.remove(force=True)` in `finally` | Guaranteed removal after success, timeout, or failure |
 
 ### Quality Gate Decision Rules
 
-| Priority | Condition | Decision |
-|----------|-----------|---------|
-| 1 | `sandbox_blocked=True` | **BLOCKED** |
-| 2 | `parsed.is_complete=False` | **INCOMPLETE** |
-| 3 | `exit_code != 0` or `failed > 0` or `errors > 0` | **FAILED** |
-| 4 | `exit_code == 0` and `passed > 0` and `failed == 0` and `errors == 0` | **PASSED** |
-| 5 | Anything else | **INCOMPLETE** |
+| Priority | Condition | Decision | Explanation |
+|----------|-----------|---------|-------------|
+| 1 | `sandbox_blocked=True` | **BLOCKED** | Infrastructure or Docker unavailable / security violation |
+| 2 | `exit_code != 0` or `failed > 0` or `errors > 0` | **FAILED** | Confirmed test failure — **never masked by incomplete parsing** |
+| 3 | `execution_status == PARTIALLY_COMPLETED` | **INCOMPLETE** | Partial implementation cannot be verified as full success |
+| 4 | `not parsed.is_complete` or `passed == 0` | **INCOMPLETE** | Exit code was 0 but no test evidence was detected |
+| 5 | `exit_code == 0 and is_complete and passed > 0 and failed == 0 and errors == 0 and execution_status == COMPLETED` | **PASSED** | Fully verified successful test run on completed implementation |
 
-> **Important:** The LLM never influences `quality_gate_decision`. It only produces `llm_explanation` after the decision is determined.
+> **Important:** The LLM never influences `quality_gate_decision`. It only produces `llm_explanation` after the decision is deterministically determined.
+
+### Dependency Preparation & Network Policy
+
+DevPilot AI runs tests in a zero-trust, network-isolated sandbox (`network_disabled=True`).
+- **Python:** Standard library test suites run out-of-the-box. Third-party packages must be vendored (e.g. pre-packaged wheels) or built into custom base images.
+- **Node.js:** Repositories must vendor their `node_modules`. DevPilot AI **never** runs `npm install` on the host to protect against malicious `preinstall`/`postinstall` lifecycle scripts.
+- **Java (Maven / Gradle):** Repositories must vendor dependencies or include a populated local `.m2`/gradle cache.
+- **Unsupported Scenarios:** Tests that make live external network calls, download dependencies at test runtime, or require external database servers are not supported in this offline sandbox.
 
 ### API Endpoints (Day 6)
 
@@ -786,6 +797,8 @@ curl -X POST http://localhost:8000/api/validation/{repo_id}/{exec_id}/run \
   "validation_id": "a1b2c3d4-...",
   "quality_gate_decision": "PASSED",
   "framework": "pytest",
+  "execution_status": "COMPLETED",
+  "execution_scope": "FULL",
   "parsed_result": {"passed": 47, "failed": 0, "errors": 0, "skipped": 1, "is_complete": true},
   "duration_seconds": 12.4,
   "message": "Quality gate passed — all tests passed."
@@ -795,21 +808,17 @@ curl -X POST http://localhost:8000/api/validation/{repo_id}/{exec_id}/run \
 ### Running Tests
 
 ```powershell
-# Full suite (Day 1–6)
+# Full suite across all Days 1 to 6
 cd "C:\Sagar\Personal Project"
 $env:PYTHONPATH = "DevPilot-AI/backend"
 python -m pytest "DevPilot-AI/backend/tests" -v
 
-# Day 6 only
+# Day 6 validation agent tests only
 python -m pytest "DevPilot-AI/backend/tests/test_validation_agents.py" -v
+
+# Real Docker integration test
+python -m pytest "DevPilot-AI/backend/tests/test_docker_integration.py" -v
 ```
 
-> **Note:** All Docker calls are mocked in the test suite. Real Docker execution requires Docker Desktop running. The sandbox never falls back to host execution when Docker is unavailable; it returns `BLOCKED`.
-
-### Known Limitations (Day 6)
-
-1. **Docker required:** If Docker Desktop is not running, all validation requests return `BLOCKED`. There is no host execution fallback by design.
-2. **Image availability:** Docker images must be pullable. Air-gapped environments need pre-loaded images.
-3. **Large repositories:** Test discovery inside Docker is limited to the execution workspace copy, not the full repository.
-4. **LLM explanation:** The Groq LLM explanation is optional and skipped when `GROQ_API_KEY` is not configured; `quality_gate_decision` is unaffected.
+> **Note on Docker Integration:** All unit tests mock Docker so that CI can run without Docker installed. The dedicated `test_docker_integration.py` file probes host Docker availability and tests live container runs if Docker is running, or asserts the `BLOCKED` safety invariant without host execution if Docker is offline.
 

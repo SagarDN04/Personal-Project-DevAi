@@ -382,3 +382,4 @@ class ResultAnalyzer:
             )
 
         return ParsedTestResult(is_complete=False)
+

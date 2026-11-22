@@ -274,6 +274,26 @@ class TestSandboxManagerConfig:
         call_kwargs = mock_client.containers.run.call_args[1]
         assert call_kwargs.get("user") == "65534:65534"
 
+    def test_no_new_privileges_in_container_config(self, tmp_path):
+        """Sandbox: security_opt contains no-new-privileges:true."""
+        mock_docker_mod, mock_client, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            mgr.run(tmp_path, ["pytest"], TestFramework.PYTEST, timeout_seconds=5)
+        call_kwargs = mock_client.containers.run.call_args[1]
+        assert "no-new-privileges:true" in call_kwargs.get("security_opt", [])
+
+    def test_docker_socket_path_rejected(self, tmp_path):
+        """Sandbox: Attempting to mount docker socket path raises SandboxUnavailableError."""
+        mock_docker_mod, _, _ = self._make_mock_docker()
+        with patch.dict("sys.modules", {"docker": mock_docker_mod, "docker.errors": mock_docker_mod.errors}):
+            mgr = SandboxManager()
+            bad_path = tmp_path / "var" / "run" / "docker.sock"
+            bad_path.parent.mkdir(parents=True, exist_ok=True)
+            bad_path.mkdir(exist_ok=True)
+            with pytest.raises(SandboxUnavailableError, match="Security violation"):
+                mgr.run(bad_path, ["pytest"], TestFramework.PYTEST)
+
     def test_resource_limits_in_container_config(self, tmp_path):
         """Sandbox: mem_limit, cpu_quota, and pids_limit are set."""
         mock_docker_mod, mock_client, _ = self._make_mock_docker()
@@ -490,6 +510,39 @@ class TestQualityGate:
             framework=TestFramework.PYTEST,
         )
         assert result == QualityGateDecision.BLOCKED
+
+    def test_failed_priority_over_incomplete_parsing(self):
+        """QualityGate: FAILED takes priority over INCOMPLETE when exit_code != 0 even if is_complete=False."""
+        result = self.gate.evaluate(
+            parsed=ParsedTestResult(is_complete=False, passed=0, failed=0),
+            exit_code=1,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        # Must NOT be masked as INCOMPLETE!
+        assert result == QualityGateDecision.FAILED
+
+    def test_failed_when_parsed_failures_exist_even_if_is_complete_false(self):
+        """QualityGate: FAILED if failures > 0 even when parsing is marked incomplete."""
+        result = self.gate.evaluate(
+            parsed=ParsedTestResult(is_complete=False, passed=0, failed=2),
+            exit_code=0,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+        )
+        assert result == QualityGateDecision.FAILED
+
+    def test_partially_completed_execution_returns_incomplete_even_if_tests_pass(self):
+        """QualityGate: PARTIALLY_COMPLETED executions cannot be certified as PASSED."""
+        from app.schemas.execution_schema import ExecutionStatus
+        result = self.gate.evaluate(
+            parsed=self._parsed(passed=10, failed=0, errors=0),
+            exit_code=0,
+            sandbox_blocked=False,
+            framework=TestFramework.PYTEST,
+            execution_status=ExecutionStatus.PARTIALLY_COMPLETED,
+        )
+        assert result == QualityGateDecision.INCOMPLETE
 
 
 # ===========================================================================
@@ -714,6 +767,34 @@ class TestRunnerAgentPersistence:
         record = runner.run_validation(repo_id, exec_id)
         assert record.quality_gate_decision == QualityGateDecision.INCOMPLETE
 
+    def test_partially_completed_execution_records_scope_and_incomplete_decision(self, tmp_path):
+        """TestRunnerAgent: PARTIALLY_COMPLETED execution records scope=PARTIAL and decision=INCOMPLETE."""
+        from app.schemas.execution_schema import ExecutionStatus
+        repo_id = "repo-persist-07"
+        exec_id = str(uuid.uuid4())
+        exec_dir = _make_execution_state(tmp_path, repo_id, exec_id, "PARTIALLY_COMPLETED")
+        (exec_dir / "conftest.py").write_text("# fixtures", encoding="utf-8")
+
+        runner = self._make_runner(tmp_path)
+
+        with patch("app.agents.test_runner_agent.SandboxManager") as MockSB:
+            mock_sb = MagicMock()
+            MockSB.return_value = mock_sb
+            mock_result = MagicMock()
+            mock_result.exit_code = 0
+            mock_result.timed_out = False
+            mock_result.stdout = "5 passed in 0.5s"
+            mock_result.stderr = ""
+            mock_result.duration_seconds = 0.5
+            mock_result.docker_image = "python:3.11.9-slim"
+            mock_sb.run.return_value = mock_result
+
+            record = runner.run_validation(repo_id, exec_id)
+
+        assert record.quality_gate_decision == QualityGateDecision.INCOMPLETE
+        assert record.execution_status == ExecutionStatus.PARTIALLY_COMPLETED
+        assert record.execution_scope == "PARTIAL"
+
 
 # ===========================================================================
 # SECTION 9 — API endpoint integration tests
@@ -832,3 +913,4 @@ class TestValidationAPIEndpoints:
             assert body["quality_gate_decision"] == "BLOCKED"
         finally:
             app.dependency_overrides.pop(get_validation_runner, None)
+
