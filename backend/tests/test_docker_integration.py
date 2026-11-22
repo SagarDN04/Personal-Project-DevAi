@@ -102,3 +102,4 @@ class TestDockerIntegration:
             assert decision == QualityGateDecision.BLOCKED
         else:
             pytest.skip("Docker is available on this host.")
+

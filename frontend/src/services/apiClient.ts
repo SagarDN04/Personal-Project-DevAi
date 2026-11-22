@@ -1,0 +1,117 @@
+import axios from 'axios'
+import type {
+  HealthResponse,
+  ChatRequest,
+  ChatResponse,
+  RepositoryAnalysisResponse,
+  RepositoryInfoResponse,
+  CodebaseIndexResponse,
+  ExecutionPlanResponse,
+  PlanApprovalResponse,
+  ExecutionResponse,
+  ValidationResponse,
+} from '@/types/api'
+
+export const apiClient = axios.create({
+  baseURL: '',
+  headers: {
+    'Content-Type': 'application/json',
+  },
+  timeout: 30000,
+})
+
+export const api = {
+  // General & Health
+  getHealth: async (): Promise<HealthResponse> => {
+    const { data } = await apiClient.get<HealthResponse>('/health')
+    return data
+  },
+
+  // AI Chat
+  sendChatMessage: async (req: ChatRequest): Promise<ChatResponse> => {
+    const { data } = await apiClient.post<ChatResponse>('/api/ai/chat', req)
+    return data
+  },
+
+  // Repository
+  uploadRepository: async (file: File): Promise<RepositoryAnalysisResponse> => {
+    const formData = new FormData()
+    formData.append('file', file)
+    const { data } = await apiClient.post<RepositoryAnalysisResponse>(
+      '/api/repository/upload',
+      formData,
+      {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        },
+      }
+    )
+    return data
+  },
+
+  getRepository: async (repoId: string): Promise<RepositoryInfoResponse> => {
+    const { data } = await apiClient.get<RepositoryInfoResponse>(`/api/repository/${repoId}`)
+    return data
+  },
+
+  // Code Intelligence
+  getCodeIndex: async (repoId: string): Promise<CodebaseIndexResponse> => {
+    const { data } = await apiClient.get<CodebaseIndexResponse>(`/api/code/index/${repoId}`)
+    return data
+  },
+
+  // Planning
+  generatePlan: async (repoId: string, userRequest: string): Promise<ExecutionPlanResponse> => {
+    const { data } = await apiClient.post<ExecutionPlanResponse>(`/api/planning/${repoId}/plan`, {
+      user_request: userRequest,
+    })
+    return data
+  },
+
+  getPlan: async (repoId: string, planId: string): Promise<ExecutionPlanResponse> => {
+    const { data } = await apiClient.get<ExecutionPlanResponse>(`/api/planning/${repoId}/plan/${planId}`)
+    return data
+  },
+
+  approvePlan: async (repoId: string, planId: string): Promise<PlanApprovalResponse> => {
+    const { data } = await apiClient.post<PlanApprovalResponse>(
+      `/api/planning/${repoId}/plan/${planId}/approve`
+    )
+    return data
+  },
+
+  // Execution
+  executePlan: async (
+    repoId: string,
+    planId: string,
+    confirm: boolean = true,
+    notes?: string
+  ): Promise<ExecutionResponse> => {
+    const { data } = await apiClient.post<ExecutionResponse>(
+      `/api/execution/${repoId}/plan/${planId}/execute`,
+      {
+        confirm_execution: confirm,
+        execution_notes: notes,
+      }
+    )
+    return data
+  },
+
+  getExecution: async (repoId: string, execId: string): Promise<ExecutionResponse> => {
+    const { data } = await apiClient.get<ExecutionResponse>(`/api/execution/${repoId}/${execId}`)
+    return data
+  },
+
+  // Validation / Quality Gate
+  runValidation: async (
+    repoId: string,
+    execId: string,
+    notes?: string
+  ): Promise<ValidationResponse> => {
+    const { data } = await apiClient.post<ValidationResponse>(
+      `/api/validation/${repoId}/${execId}/run`,
+      { run_notes: notes }
+    )
+    return data
+  },
+}

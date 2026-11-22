@@ -1,0 +1,79 @@
+/**
+ * DevPilot AI — Design System Semantic Tokens
+ * Visual Identity: Soft Charcoal + Muted Terracotta
+ */
+
+:root {
+  /* Light Theme Color Tokens */
+  --color-bg: #F7F5F1;
+  --color-bg-secondary: #EFECE6;
+  --color-surface: #FFFFFF;
+  --color-surface-elevated: #FAF8F5;
+
+  --color-text-primary: #292A26;
+  --color-text-secondary: #77746D;
+  --color-text-muted: #969087;
+
+  --color-border: #E6E1D9;
+
+  --color-accent: #B96F55;
+  --color-accent-hover: #A65F48;
+  --color-accent-subtle: #F3E5DE;
+
+  --color-success: #66866C;
+  --color-warning: #C18A4D;
+  --color-error: #B85C55;
+  --color-info: #74818A;
+
+  /* Supporting Palette */
+  --color-sage: #8F9A82;
+  --color-clay: #D9BFA9;
+  --color-sand: #D6C6B5;
+  --color-slate: #74818A;
+  --color-rose: #B77A76;
+
+  /* Elevation Shadows */
+  --shadow-color: rgba(41, 42, 38, 0.05);
+
+  /* Radii */
+  --radius-card: 12px;
+  --radius-input: 9px;
+  --radius-button: 9px;
+  --radius-badge: 6px;
+
+  /* Transitions */
+  --transition-theme: 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark {
+  /* Dark Theme Color Tokens */
+  --color-bg: #242522;
+  --color-bg-secondary: #2D2E2A;
+  --color-surface: #343530;
+  --color-surface-elevated: #3B3B35;
+
+  --color-text-primary: #F1EDE6;
+  --color-text-secondary: #B8B2A8;
+  --color-text-muted: #918C82;
+
+  --color-border: #45453F;
+
+  --color-accent: #D18A70;
+  --color-accent-hover: #DF9A80;
+  --color-accent-subtle: #49352F;
+
+  --color-success: #8EAD8C;
+  --color-warning: #D8A66C;
+  --color-error: #D77D73;
+  --color-info: #94A8B4;
+
+  /* Supporting Palette */
+  --color-sage: #8F9A82;
+  --color-clay: #D9BFA9;
+  --color-sand: #D6C6B5;
+  --color-slate: #74818A;
+  --color-rose: #B77A76;
+
+  /* Elevation Shadows */
+  --shadow-color: rgba(0, 0, 0, 0.35);
+}
