@@ -737,24 +737,27 @@ TestRunnerAgent
 | **Maven** | `pom.xml` | `maven:3.9.8-eclipse-temurin-21-alpine` | `mvn test -B` |
 | **Gradle** | `build.gradle` or `build.gradle.kts` | `gradle:8.8-jdk21-alpine` | `gradle test --console=plain` |
 
-### Docker Security Configuration
+### Docker Security Configuration & Hardening (Defense-in-Depth)
 
-| Constraint | Value | Purpose |
-|-----------|-------|---------|
-| `network_disabled` | `True` | Zero external network access (prevents exfiltration & remote exploits) |
-| `user` | `65534:65534` (nobody) | Strict non-root execution inside container |
-| `security_opt` | `["no-new-privileges:true"]` | Disallows setuid and privilege escalation |
-| `cap_drop` | `["ALL"]` | Drops all Linux capabilities (chown, dac_override, net_raw, etc.) |
-| Docker Socket Defense | Explicit path verification | Forbids any mount targeting `docker.sock` or host engine pipes |
-| `privileged` | `False` | No host privilege escalation or raw device access |
-| `mem_limit` | `512m` | Bounded memory consumption per test run |
-| `cpu_quota` | `50000` (50 %) | Bounded CPU allocation (half a core) |
-| `pids_limit` | `64` | Process ceiling to prevent fork bombs |
-| `read_only` | `True` | Root filesystem mounted read-only |
-| Output Cap | 1 MiB hard ceiling | Truncates stdout/stderr to prevent memory exhaustion |
-| `environment` | `{}` | Host environment variables, secrets, and API keys are NEVER forwarded |
-| Writable tmpfs | `/tmp:size=64m,exec`, `/.pytest_cache:size=16m`, `/root/.cache:size=16m` | Temporary ephemeral caches only |
-| Container cleanup | `container.remove(force=True)` in `finally` | Guaranteed removal after success, timeout, or failure |
+DevPilot AI executes untrusted repository code inside Docker containers with strict defense-in-depth isolation. **Untrusted code NEVER executes directly on the host machine, and host fallback is strictly prohibited.**
+
+| Security Control | Implementation | Threat Mitigated |
+|---|---|---|
+| **Zero Host Execution** | Hard failure (`BLOCKED` decision) if Docker is unavailable | Host filesystem, process, and credential compromise |
+| **Workspace Confinement** | Strict path validation restricting mounts to dedicated execution root; symlink resolution; blocks `..` traversal, filesystem root `/` or `C:\`, Docker socket paths, and sensitive system directories | Host path traversal, arbitrary directory mounting, host overwrite |
+| **Non-Root Execution** | `user="65534:65534"` (`nobody:nogroup`) | In-container privilege escalation and host root mapping |
+| **Linux Capability Drop** | `cap_drop=["ALL"]` | Kernel exploits, raw sockets, process ptrace, file permission overrides |
+| **Privilege Escalation Defense** | `security_opt=["no-new-privileges:true"]`, `privileged=False` | `setuid`/`setgid` binary execution and container breakout |
+| **Network Isolation** | `network_disabled=True`, `network_mode="none"` | Data exfiltration, reverse shells, SSRF, network lateral movement |
+| **Root Filesystem Protection** | `read_only=True` | In-container binary tampering, backdoor persistence |
+| **Restricted Writable Caches** | `tmpfs` mounts: `/tmp:size=64m,exec,mode=1777`, `/.pytest_cache:size=16m`, `/root/.cache:size=16m` | Disk exhaustion, cross-run persistence |
+| **Resource Quotas** | `mem_limit="512m"`, `cpu_quota=50000`, `cpu_period=100000`, `pids_limit=64` | Denial of service via memory exhaustion, CPU starvation, fork bombs |
+| **Timeout Termination** | Accurate timeout tracking (`requests.exceptions.Timeout`, `ReadTimeoutError`), immediate SIGKILL, wait for termination, exit code 124 | Infinite loops, hanging test processes |
+| **Bounded Output Streaming** | Chunk-by-chunk stream capture with 1 MiB hard ceiling per stream (`stdout`/`stderr`), separate capture, and explicit truncation markers | Host memory exhaustion from high-volume log spam |
+| **Container Lifecycle & Cleanup** | Metadata labels (`managed-by: sandbox-manager`, `execution_id`), guaranteed removal in `finally` blocks, and `cleanup_orphaned_containers()` reaper | Resource leaks and orphaned container accumulation |
+| **Environment Cleansing** | `environment={}` (empty environment dict) | Host environment variables, API keys, and secrets leakage |
+| **Command Allowlist** | Static allowlist of validated test runners (`pytest`, `unittest`, `npm`, `mvn`, `gradle`) with shell metacharacter rejection `[;&|><`$\n\r]` | Command injection, arbitrary script execution |
+| **Atomic Concurrency Guard** | Thread-safe `_in_progress_validations` set with locking | Race conditions and concurrent duplicate validation runs |
 
 ### Quality Gate Decision Rules
 
