@@ -744,19 +744,19 @@ DevPilot AI executes untrusted repository code inside Docker containers with str
 | Security Control | Implementation | Threat Mitigated |
 |---|---|---|
 | **Zero Host Execution** | Hard failure (`BLOCKED` decision) if Docker is unavailable | Host filesystem, process, and credential compromise |
-| **Workspace Confinement** | Strict path validation restricting mounts to dedicated execution root; symlink resolution; blocks `..` traversal, filesystem root `/` or `C:\`, Docker socket paths, and sensitive system directories | Host path traversal, arbitrary directory mounting, host overwrite |
+| **Workspace Confinement** | Strict path validation restricting mounts to dedicated execution root; symlink and junction verification; blocks `..` traversal, filesystem root `/` or `C:\`, Windows named pipes, Docker socket paths, and sensitive system directories | Host path traversal, arbitrary directory mounting, host overwrite |
 | **Non-Root Execution** | `user="65534:65534"` (`nobody:nogroup`) | In-container privilege escalation and host root mapping |
 | **Linux Capability Drop** | `cap_drop=["ALL"]` | Kernel exploits, raw sockets, process ptrace, file permission overrides |
 | **Privilege Escalation Defense** | `security_opt=["no-new-privileges:true"]`, `privileged=False` | `setuid`/`setgid` binary execution and container breakout |
 | **Network Isolation** | `network_disabled=True`, `network_mode="none"` | Data exfiltration, reverse shells, SSRF, network lateral movement |
 | **Root Filesystem Protection** | `read_only=True` | In-container binary tampering, backdoor persistence |
-| **Restricted Writable Caches** | `tmpfs` mounts: `/tmp:size=64m,exec,mode=1777`, `/.pytest_cache:size=16m`, `/root/.cache:size=16m` | Disk exhaustion, cross-run persistence |
+| **Restricted Writable Caches** | `tmpfs` mounts: `/tmp:size=64m,exec,mode=1777`, `/.pytest_cache:size=16m,mode=1777`, `/.cache:size=16m,mode=1777` | Disk exhaustion, cross-run persistence |
 | **Resource Quotas** | `mem_limit="512m"`, `cpu_quota=50000`, `cpu_period=100000`, `pids_limit=64` | Denial of service via memory exhaustion, CPU starvation, fork bombs |
-| **Timeout Termination** | Accurate timeout tracking (`requests.exceptions.Timeout`, `ReadTimeoutError`), immediate SIGKILL, wait for termination, exit code 124 | Infinite loops, hanging test processes |
-| **Bounded Output Streaming** | Chunk-by-chunk stream capture with 1 MiB hard ceiling per stream (`stdout`/`stderr`), separate capture, and explicit truncation markers | Host memory exhaustion from high-volume log spam |
-| **Container Lifecycle & Cleanup** | Metadata labels (`managed-by: sandbox-manager`, `execution_id`), guaranteed removal in `finally` blocks, and `cleanup_orphaned_containers()` reaper | Resource leaks and orphaned container accumulation |
+| **Timeout Termination** | Real wall-clock execution deadline tracking (`time.monotonic()`), distinguishing genuine timeouts from client socket read errors; immediate SIGKILL escalation, wait for termination, exit code 124 | Infinite loops, hanging test processes |
+| **Bounded Output Streaming** | Chunk-by-chunk stream capture with 1 MiB hard ceiling independently for `stdout` and `stderr`; terminates runaway output generators and appends explicit truncation markers | Host memory exhaustion from high-volume log spam |
+| **Container Lifecycle & Cleanup** | Unique execution UUIDs, process PID labels, creation timestamps (`app=devpilot-ai`, `managed-by=sandbox-manager`); guaranteed removal in `finally` blocks; active container protection; retryable failed cleanups queue; and stale orphan reaper | Resource leaks and orphaned container accumulation |
 | **Environment Cleansing** | `environment={}` (empty environment dict) | Host environment variables, API keys, and secrets leakage |
-| **Command Allowlist** | Static allowlist of validated test runners (`pytest`, `unittest`, `npm`, `mvn`, `gradle`) with shell metacharacter rejection `[;&|><`$\n\r]` | Command injection, arbitrary script execution |
+| **Exact Command Allowlisting** | Exact argument matching against `ALLOWED_COMMANDS` / `ALLOWED_EXACT_COMMANDS` for each framework; rejects modified flags, unauthorized arguments, and shell metacharacters `[;&|><`$\n\r()\[\]{}*?~]` | Command injection, arbitrary script execution, parameter tampering |
 | **Atomic Concurrency Guard** | Thread-safe `_in_progress_validations` set with locking | Race conditions and concurrent duplicate validation runs |
 
 ### Quality Gate Decision Rules

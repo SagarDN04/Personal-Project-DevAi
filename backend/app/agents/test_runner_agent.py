@@ -208,6 +208,7 @@ class TestRunnerAgent:
                     workspace_path=execution_dir,
                     command=command,
                     framework=framework,
+                    execution_id=execution_id,
                 )
                 exit_code = result.exit_code
                 timed_out = result.timed_out

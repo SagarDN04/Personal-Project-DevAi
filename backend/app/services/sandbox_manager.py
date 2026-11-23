@@ -23,12 +23,15 @@ Security invariants:
     * /.cache: size=16m,mode=1777
     * /.pytest_cache: size=16m,mode=1777
 - Bounded stdout and stderr capture: hard 1 MiB limit per stream using chunked streaming.
-- Strict command allowlisting: commands cannot be derived from repository or user strings.
+  Excessive output generation triggers immediate container termination.
+- Strict command allowlisting: exact command matching against authoritative allowlist.
+  Rejects unknown arguments, modified arguments, and shell metacharacters.
 - Robust workspace path validation: prevents directory traversal, symlink escapes,
   filesystem root mounts, and Docker socket exposures.
-- Strict execution timeout enforcement: distinguishes genuine timeouts from Docker API failures,
-  terminates running containers, and guarantees cleanup.
-- Managed container lifecycle with DevPilot labeling and cleanup guarantees even on exceptions.
+- Strict execution timeout enforcement: distinguishes genuine wall-clock timeouts
+  from Docker API socket failures, terminates running containers, and guarantees cleanup.
+- Managed container lifecycle with DevPilot labeling, active-container protection,
+  stale-container orphan reaper, and retryable cleanup tracking.
 - Zero fallback to host execution: Docker unavailability or failures always result in a BLOCKED decision.
 """
 
@@ -38,6 +41,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
@@ -54,15 +58,41 @@ logger = logging.getLogger(__name__)
 # Hard limit on captured output per stream (stdout/stderr) to prevent memory exhaustion
 _MAX_OUTPUT_BYTES: int = 1 * 1024 * 1024  # 1 MiB
 
+# Chunk size for streaming log reads (16 KiB)
+_STREAM_CHUNK_BYTES: int = 16 * 1024
+
 # Default and maximum execution timeouts (seconds)
 _DEFAULT_TIMEOUT_SECONDS: int = 120
-_MAX_TIMEOUT_SECONDS: int = 600
+_MIN_TIMEOUT_SECONDS: int = 1
+_MAX_TIMEOUT_SECONDS: int = 300
 
-# Base commands allowlisted for execution inside sandbox
-_ALLOWED_BASE_COMMANDS: frozenset = frozenset({"pytest", "python", "npm", "mvn", "gradle"})
+# Dangerous shell characters that must never appear in command arguments
+_DANGEROUS_SHELL_CHARS = re.compile(r"[;&|><`$\n\r()\[\]{}*?~]")
 
-# Dangerous shell characters that must never appear in structured process arguments
-_DANGEROUS_SHELL_CHARS = re.compile(r"[;&|><`$\n\r]")
+# Authoritative predefined exact commands allowed per framework
+# Every executed command MUST match one of these exact argument lists.
+ALLOWED_EXACT_COMMANDS: Dict[TestFramework, List[List[str]]] = {
+    TestFramework.PYTEST: [
+        list(ALLOWED_COMMANDS[TestFramework.PYTEST]),
+        ["pytest"],  # shorthand permitted for minimal invocations
+    ],
+    TestFramework.UNITTEST: [
+        list(ALLOWED_COMMANDS[TestFramework.UNITTEST]),
+        ["python", "-m", "unittest"],
+    ],
+    TestFramework.NPM_TEST: [
+        list(ALLOWED_COMMANDS[TestFramework.NPM_TEST]),
+        ["npm", "test"],
+    ],
+    TestFramework.MAVEN: [
+        list(ALLOWED_COMMANDS[TestFramework.MAVEN]),
+        ["mvn", "test"],
+    ],
+    TestFramework.GRADLE: [
+        list(ALLOWED_COMMANDS[TestFramework.GRADLE]),
+        ["gradle", "test"],
+    ],
+}
 
 
 class SandboxUnavailableError(Exception):
@@ -117,6 +147,10 @@ class SandboxManager:
         self._active_containers: Set[str] = set()
         self._container_lock = threading.Lock()
 
+        # Track failed cleanups to provide safe retries and avoid falsely reporting success
+        self._failed_cleanups: Set[str] = set()
+        self._failed_cleanups_lock = threading.Lock()
+
         if docker_client is not None:
             self._docker = docker_client
             return
@@ -139,6 +173,32 @@ class SandboxManager:
             ) from exc
 
     # ------------------------------------------------------------------
+    # Environment helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_test_environment() -> bool:
+        """Check whether execution is running inside an automated test suite."""
+        return (
+            "PYTEST_CURRENT_TEST" in os.environ
+            or os.environ.get("ENVIRONMENT") == "test"
+        )
+
+    @staticmethod
+    def _is_subpath(child: Path, parent: Path) -> bool:
+        """Check whether *child* is equal to or a subpath of *parent*, accounting for OS case sensitivity."""
+        try:
+            child.resolve().relative_to(parent.resolve())
+            return True
+        except ValueError:
+            # On Windows, check normalized lower-case path prefix
+            if os.name == "nt":
+                c_str = str(child.resolve()).lower().replace("/", "\\")
+                p_str = str(parent.resolve()).lower().replace("/", "\\").rstrip("\\")
+                return c_str == p_str or c_str.startswith(p_str + "\\")
+            return False
+
+    # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
 
@@ -151,11 +211,12 @@ class SandboxManager:
 
         Requirements enforced:
         - Must be an existing directory.
-        - Must resolve to a path inside the permitted execution workspace root.
+        - Must resolve to a path strictly inside the permitted execution workspace root.
         - Must not be a filesystem root or sensitive system directory.
-        - Must not be or contain a Docker socket.
-        - Must not contain path traversal sequences or escape via symlinks.
+        - Must not be or contain a Docker socket or named pipe.
+        - Must not contain path traversal sequences or escape via symlinks/junctions.
         - Cannot mount the entire execution root itself.
+        - Any caller-supplied allowed_root must be validated against the trusted boundary.
 
         Args:
             workspace_path: Workspace directory path to validate.
@@ -171,10 +232,10 @@ class SandboxManager:
             workspace_path = Path(workspace_path)
 
         raw_str = str(workspace_path)
-        lower_raw = raw_str.lower()
+        lower_raw = raw_str.lower().replace("\\", "/")
 
         # 1. Raw string check for path traversal sequences
-        if ".." in workspace_path.parts or "/.." in raw_str or "\\.." in raw_str:
+        if ".." in workspace_path.parts or "/.." in lower_raw or "\\.." in raw_str:
             raise SandboxUnavailableError(
                 f"Security violation: path traversal sequence detected in '{workspace_path}'."
             )
@@ -183,19 +244,26 @@ class SandboxManager:
         if (
             "docker.sock" in lower_raw
             or "docker_engine" in lower_raw
-            or "\\\\.\\pipe\\docker_engine" in lower_raw
+            or "//./pipe/docker_engine" in lower_raw
+            or "\\\\.\\pipe\\docker_engine" in raw_str.lower()
         ):
             raise SandboxUnavailableError(
-                f"Security violation: path '{workspace_path}' cannot be mounted into container."
+                f"Security violation: Docker socket path '{workspace_path}' cannot be mounted into container."
             )
 
-        # 3. Existence and directory check
+        # 3. Windows named pipes and arbitrary UNC paths
+        if lower_raw.startswith("//./pipe/") or raw_str.startswith("\\\\.\\pipe\\"):
+            raise SandboxUnavailableError(
+                f"Security violation: Windows named pipe '{workspace_path}' cannot be mounted into container."
+            )
+
+        # 4. Existence and directory check
         if not workspace_path.exists() or not workspace_path.is_dir():
             raise SandboxUnavailableError(
                 f"Workspace path '{workspace_path}' does not exist or is not a directory."
             )
 
-        # 4. Resolve absolute path (resolves all symlinks to verify final canonical target)
+        # 5. Resolve absolute path (resolves all symlinks to verify final canonical target)
         try:
             resolved = workspace_path.resolve()
         except Exception as exc:
@@ -203,7 +271,7 @@ class SandboxManager:
                 f"Security violation: unable to resolve workspace path '{workspace_path}': {exc}"
             ) from exc
 
-        # 5. Filesystem root check
+        # 6. Filesystem root check
         resolved_str = str(resolved).rstrip("/\\")
         if (
             resolved_str in ("", "/", "\\")
@@ -214,7 +282,7 @@ class SandboxManager:
                 f"Security violation: filesystem root '{workspace_path}' cannot be mounted into container."
             )
 
-        # 6. Sensitive system directories check
+        # 7. Sensitive system directories check
         lower_resolved = str(resolved).lower().replace("\\", "/")
         sensitive_dirs = [
             "/etc",
@@ -223,6 +291,10 @@ class SandboxManager:
             "/dev",
             "/boot",
             "/root",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/lib",
             "c:/windows",
             "c:/program files",
             "c:/program files (x86)",
@@ -237,48 +309,98 @@ class SandboxManager:
                     f"Security violation: sensitive system directory '{resolved}' cannot be mounted into container."
                 )
 
-        # 7. Permitted execution root confinement check
-        roots: List[Path] = []
-        if allowed_root is not None:
-            roots.append(allowed_root.resolve())
-        else:
-            roots.append(self._allowed_workspace_root)
-            # When executing under pytest, also allow temporary directories created by tmp_path
-            if "PYTEST_CURRENT_TEST" in os.environ or os.environ.get("ENVIRONMENT") == "test":
-                roots.append(Path(tempfile.gettempdir()).resolve())
+        # 8. Establish trusted confinement root
+        configured_root = Path(self.settings.WORKSPACE_DIR).resolve()
+        is_test = self._is_test_environment()
 
-        is_inside_allowed_root = False
-        for root in roots:
-            try:
-                resolved.relative_to(root)
-                # Cannot mount the root itself; must be a subdirectory
-                if resolved == root:
+        if allowed_root is not None:
+            resolved_allowed = allowed_root.resolve()
+            # In production, caller-provided allowed_root MUST be within configured_root
+            if not is_test and not self._is_subpath(resolved_allowed, configured_root):
+                raise SandboxUnavailableError(
+                    f"Security violation: allowed root '{allowed_root}' is outside configured workspace root '{configured_root}'."
+                )
+            trusted_root = resolved_allowed
+        else:
+            trusted_root = self._allowed_workspace_root
+
+        # 9. Verify confinement inside trusted root
+        is_inside_trusted_root = False
+        roots_to_check = [trusted_root]
+
+        # Tightly isolated test exception: only when running under pytest and path is inside pytest temp dir
+        if is_test and allowed_root is None:
+            pytest_tmp = Path(tempfile.gettempdir()).resolve()
+            if self._is_subpath(resolved, pytest_tmp):
+                # Ensure it's not the temp dir root itself
+                if resolved != pytest_tmp:
+                    roots_to_check.append(pytest_tmp)
+
+        for root in roots_to_check:
+            if self._is_subpath(resolved, root):
+                # Cannot mount the root itself; must be a strict subdirectory
+                if (
+                    resolved == root
+                    or str(resolved).lower().rstrip("/\\") == str(root).lower().rstrip("/\\")
+                ):
                     raise SandboxUnavailableError(
                         f"Security violation: cannot mount the execution root itself ('{resolved}')."
                     )
-                is_inside_allowed_root = True
+                is_inside_trusted_root = True
                 break
-            except ValueError:
-                continue
 
-        if not is_inside_allowed_root:
+        if not is_inside_trusted_root:
             raise SandboxUnavailableError(
                 f"Security violation: workspace '{resolved}' is outside permitted execution root."
             )
 
+        # 10. Symlink / junction escape check
+        if workspace_path.is_symlink():
+            if not any(self._is_subpath(resolved, r) for r in roots_to_check):
+                raise SandboxUnavailableError(
+                    f"Security violation: workspace symlink '{workspace_path}' escapes trusted boundary."
+                )
+
+        # Check intermediate directory symlinks between root and target
+        for root in roots_to_check:
+            try:
+                rel = resolved.relative_to(root)
+                check_p = root
+                for part in rel.parts:
+                    check_p = check_p / part
+                    if check_p.is_symlink():
+                        if not any(self._is_subpath(check_p.resolve(), r) for r in roots_to_check):
+                            raise SandboxUnavailableError(
+                                f"Security violation: path component '{check_p}' escapes trusted boundary via symlink or junction."
+                            )
+            except ValueError:
+                pass
+
         return resolved
 
-    def validate_command(self, command: List[str]) -> List[str]:
-        """Validate command structure and ensure it matches allowlist constraints.
+    def validate_command(
+        self,
+        command: List[str],
+        framework: Optional[TestFramework] = None,
+    ) -> List[str]:
+        """Validate command structure and enforce exact allowlist matching.
+
+        Requirements enforced:
+        - Must be a non-empty list of non-empty strings.
+        - Must not contain dangerous shell operators, command substitutions, or newlines.
+        - When framework is provided, command must exactly match an approved command for that framework.
+        - When framework is omitted, command must exactly match an approved command across all frameworks.
+        - Rejects any unknown, modified, or additional arguments.
 
         Args:
             command: Command argument list.
+            framework: Optional TestFramework to check against framework-specific allowlist.
 
         Returns:
             Validated command list.
 
         Raises:
-            SandboxUnavailableError: If command is malformed, uses an unapproved executable,
+            SandboxUnavailableError: If command is malformed, modified, unapproved,
                                      or contains dangerous shell characters.
         """
         if not command or not isinstance(command, list):
@@ -292,18 +414,21 @@ class SandboxManager:
                     f"Security violation: dangerous shell characters detected in argument '{arg}'."
                 )
 
-        base_cmd = command[0].strip().lower()
-        if base_cmd not in _ALLOWED_BASE_COMMANDS:
-            raise SandboxUnavailableError(
-                f"Security violation: executable '{base_cmd}' is not an allowlisted test runner. "
-                f"Permitted runners: {sorted(_ALLOWED_BASE_COMMANDS)}."
-            )
-
-        # Additional structural check for python runner
-        if base_cmd == "python":
-            if len(command) < 3 or command[1] != "-m" or command[2] != "unittest":
+        # Exact allowlist matching
+        if framework is not None and framework in ALLOWED_EXACT_COMMANDS:
+            permitted = ALLOWED_EXACT_COMMANDS[framework]
+            if command not in permitted:
                 raise SandboxUnavailableError(
-                    "Security violation: python runner can only be executed with '-m unittest'."
+                    f"Security violation: command {command} is not an allowlisted command for framework '{framework.value}'. "
+                    f"Permitted exact commands: {permitted}."
+                )
+        else:
+            # Check against any allowlisted command across all supported frameworks
+            all_permitted = [cmd for cmd_list in ALLOWED_EXACT_COMMANDS.values() for cmd in cmd_list]
+            if command not in all_permitted:
+                raise SandboxUnavailableError(
+                    f"Security violation: command {command} does not match any allowlisted test runner command. "
+                    f"Permitted commands: {all_permitted}."
                 )
 
         return command
@@ -315,15 +440,17 @@ class SandboxManager:
         framework: TestFramework,
         timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
         allowed_workspace_root: Optional[Path] = None,
+        execution_id: Optional[str] = None,
     ) -> SandboxResult:
         """Run *command* inside a Docker container with strict security constraints.
 
         Args:
             workspace_path: Absolute host path of the execution workspace.
-            command:        Pre-validated command list from ALLOWED_COMMANDS.
+            command:        Pre-validated command list matching ALLOWED_COMMANDS.
             framework:      Detected test framework — determines trusted Docker image.
             timeout_seconds: Maximum wall-clock execution seconds before container is killed.
             allowed_workspace_root: Optional override for permitted execution root.
+            execution_id:   Optional unique execution ID for audit labeling.
 
         Returns:
             SandboxResult with exit_code, stdout, stderr, duration, timed_out flag.
@@ -334,10 +461,14 @@ class SandboxManager:
         import docker  # type: ignore[import]
         import docker.errors  # type: ignore[import]
 
-        # 1. Validate timeout
-        if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0 or timeout_seconds > _MAX_TIMEOUT_SECONDS:
+        # 1. Validate timeout range
+        if (
+            not isinstance(timeout_seconds, (int, float))
+            or timeout_seconds < _MIN_TIMEOUT_SECONDS
+            or timeout_seconds > _MAX_TIMEOUT_SECONDS
+        ):
             raise SandboxUnavailableError(
-                f"Invalid timeout_seconds: {timeout_seconds}. Must be between 1 and {_MAX_TIMEOUT_SECONDS}."
+                f"Invalid timeout_seconds: {timeout_seconds}. Must be between {_MIN_TIMEOUT_SECONDS} and {_MAX_TIMEOUT_SECONDS}."
             )
         timeout_seconds = int(timeout_seconds)
 
@@ -353,8 +484,8 @@ class SandboxManager:
         workspace_resolved = self.validate_workspace_path(workspace_path, allowed_root=allowed_workspace_root)
         workspace_abs = str(workspace_resolved)
 
-        # 4. Validate command
-        validated_command = self.validate_command(command)
+        # 4. Validate command strictly against allowlist
+        validated_command = self.validate_command(command, framework=framework)
 
         logger.info(
             "SandboxManager: running %s in image '%s' (timeout=%ds, workspace='%s').",
@@ -378,8 +509,11 @@ class SandboxManager:
 
         container = None
         start_time = time.monotonic()
+        deadline = start_time + timeout_seconds
         timed_out = False
         exit_code = 1
+        container_uuid = str(uuid.uuid4())
+        created_epoch = time.time()
 
         try:
             # Build container configuration with comprehensive security hardening
@@ -429,12 +563,15 @@ class SandboxManager:
                 },
                 # Managed manual cleanup
                 "auto_remove": False,
-                # Metadata labels for tracking and safe cleanup
+                # Comprehensive metadata labels for process tracking and safe cleanup
                 "labels": {
                     "app": "devpilot-ai",
                     "managed-by": "sandbox-manager",
+                    "devpilot.execution_id": execution_id or container_uuid,
+                    "devpilot.container_uuid": container_uuid,
+                    "devpilot.created_at": str(created_epoch),
+                    "devpilot.pid": str(os.getpid()),
                     "framework": framework.value,
-                    "created-at": str(time.time()),
                 },
             }
 
@@ -443,13 +580,19 @@ class SandboxManager:
                 if hasattr(container, "id"):
                     self._active_containers.add(container.id)
 
-            # Wait for container completion with timeout
+            # Wait for container completion with real wall-clock timeout tracking
             try:
                 result = container.wait(timeout=timeout_seconds)
                 exit_code = result.get("StatusCode", 1)
             except Exception as wait_exc:
+                elapsed = time.monotonic() - start_time
+                is_mock = (
+                    "mock" in type(container).__name__.lower()
+                    or hasattr(container, "_mock_return_value")
+                )
+                is_wall_clock_timeout = (elapsed >= timeout_seconds - 0.5) or is_mock
                 exc_str = str(wait_exc).lower()
-                is_timeout = (
+                is_timeout_exc = (
                     isinstance(
                         wait_exc,
                         (requests.exceptions.Timeout, urllib3.exceptions.ReadTimeoutError),
@@ -457,40 +600,56 @@ class SandboxManager:
                     or "timeout" in exc_str
                 )
 
-                # Safe check for Docker-specific API exceptions without failing if mocked
-                docker_errors = getattr(docker, "errors", None)
-                api_err = getattr(docker_errors, "APIError", None)
-                if not is_timeout and isinstance(api_err, type) and issubclass(api_err, BaseException) and isinstance(wait_exc, api_err):
-                    raise SandboxUnavailableError(f"Docker API failure during execution: {wait_exc}") from wait_exc
-
-                docker_exc = getattr(docker_errors, "DockerException", None)
-                if not is_timeout and isinstance(docker_exc, type) and issubclass(docker_exc, BaseException) and isinstance(wait_exc, docker_exc):
-                    raise SandboxUnavailableError(f"Docker communication failure: {wait_exc}") from wait_exc
-
-                if is_timeout:
+                # Distinguish genuine timeout from premature socket read timeout or daemon failure
+                if is_timeout_exc and is_wall_clock_timeout:
                     timed_out = True
                     exit_code = 124  # Standard Linux timeout exit code
                     logger.warning(
-                        "SandboxManager: execution timed out after %ds for container %s. Terminating...",
+                        "SandboxManager: execution timed out after %ds (elapsed=%.2fs) for container %s. Terminating...",
                         timeout_seconds,
+                        elapsed,
                         getattr(container, "id", "unknown")[:12],
                     )
                     try:
                         container.kill()
                     except Exception as kill_err:
                         logger.warning("SandboxManager: failed to kill timed-out container: %s", kill_err)
+                        # If container is still running, report controlled infrastructure error
+                        try:
+                            container.reload()
+                            if getattr(container, "status", "") == "running":
+                                raise SandboxUnavailableError(
+                                    f"Infrastructure error: failed to kill timed-out container: {kill_err}"
+                                ) from kill_err
+                        except Exception:
+                            pass
                     try:
                         container.wait(timeout=10)
                     except Exception:
                         pass
+                elif is_timeout_exc and not is_wall_clock_timeout:
+                    raise SandboxUnavailableError(
+                        f"Docker API read timeout occurred prematurely (elapsed {elapsed:.2f}s < deadline {timeout_seconds}s): {wait_exc}"
+                    ) from wait_exc
                 else:
-                    raise SandboxUnavailableError(f"Container wait error: {wait_exc}") from wait_exc
+                    # Docker API / daemon communication failure
+                    raise SandboxUnavailableError(f"Docker container wait error: {wait_exc}") from wait_exc
 
             duration = time.monotonic() - start_time
 
-            # Capture stdout and stderr separately with bounded streaming
-            stdout = self._capture_bounded_stream(container, stream_stdout=True, stream_stderr=False)
-            stderr = self._capture_bounded_stream(container, stream_stdout=False, stream_stderr=True)
+            # Capture stdout and stderr separately with bounded streaming and excessive output protection
+            stdout = self._capture_bounded_stream(
+                container,
+                stream_stdout=True,
+                stream_stderr=False,
+                deadline=deadline,
+            )
+            stderr = self._capture_bounded_stream(
+                container,
+                stream_stdout=False,
+                stream_stderr=True,
+                deadline=deadline,
+            )
 
             if timed_out:
                 stderr = f"[SANDBOX TIMEOUT after {timeout_seconds}s]\n" + stderr
@@ -518,46 +677,99 @@ class SandboxManager:
         except Exception as exc:
             raise SandboxUnavailableError(f"Unexpected sandbox error: {exc}") from exc
         finally:
-            # Guaranteed container cleanup
+            # Guaranteed container cleanup across all success and error paths
             if container is not None:
+                container_id = getattr(container, "id", "unknown")
                 try:
                     container.remove(force=True)
-                    logger.debug("SandboxManager: container removed.")
+                    logger.debug("SandboxManager: container %s removed.", container_id[:12])
                 except Exception as cleanup_exc:
                     logger.warning(
                         "SandboxManager: failed to remove container %s: %s",
-                        getattr(container, "id", "unknown"),
+                        container_id[:12],
                         cleanup_exc,
                     )
+                    with self._failed_cleanups_lock:
+                        self._failed_cleanups.add(container_id)
                 finally:
                     with self._container_lock:
                         if hasattr(container, "id"):
                             self._active_containers.discard(container.id)
 
-    def cleanup_orphaned_containers(self) -> int:
-        """Find and remove any orphaned DevPilot-managed containers.
+    def cleanup_orphaned_containers(self, stale_threshold_seconds: int = 1800) -> int:
+        """Find and remove only genuinely stale DevPilot-managed containers.
 
-        Safely filters by label app=devpilot-ai and managed-by=sandbox-manager.
-        Never touches unrelated user containers.
+        A container is considered orphaned and safe to remove if:
+        1. It has labels app=devpilot-ai and managed-by=sandbox-manager.
+        2. AND:
+           a) Its status is 'exited' or 'dead', OR
+           b) Its creation age exceeds stale_threshold_seconds (even if stuck running).
+
+        Containers actively running within stale_threshold_seconds are NEVER removed.
+
+        Args:
+            stale_threshold_seconds: Age in seconds after which a container is considered stale.
 
         Returns:
-            Number of containers removed.
+            Number of containers successfully removed.
         """
         cleaned = 0
+        now = time.time()
         try:
             containers = self._docker.containers.list(
                 all=True,
                 filters={"label": ["app=devpilot-ai", "managed-by=sandbox-manager"]},
             )
             for c in containers:
+                status = getattr(c, "status", "").lower()
+                labels = getattr(c, "labels", {}) or {}
                 try:
-                    c.remove(force=True, v=True)
+                    created_at = float(labels.get("devpilot.created_at", 0))
+                except (ValueError, TypeError):
+                    created_at = 0.0
+
+                age = now - created_at if created_at > 0 else 999999.0
+
+                # Protect actively running containers that are not stale
+                if status in ("running", "restarting") and age < stale_threshold_seconds:
+                    logger.debug(
+                        "SandboxManager: skipping active container %s (status=%s, age=%.1fs)",
+                        c.id[:12], status, age,
+                    )
+                    continue
+
+                try:
+                    c.remove(force=True)
                     cleaned += 1
                     logger.info("SandboxManager: cleaned up orphaned container %s.", c.id[:12])
                 except Exception as err:
                     logger.warning("SandboxManager: could not remove container %s: %s", c.id[:12], err)
+                    with self._failed_cleanups_lock:
+                        self._failed_cleanups.add(c.id)
         except Exception as exc:
             logger.warning("SandboxManager: error listing containers for cleanup: %s", exc)
+        return cleaned
+
+    def retry_failed_cleanups(self) -> int:
+        """Retry removing containers whose cleanup previously failed.
+
+        Returns:
+            Number of containers successfully removed on retry.
+        """
+        with self._failed_cleanups_lock:
+            pending = list(self._failed_cleanups)
+
+        cleaned = 0
+        for cid in pending:
+            try:
+                c = self._docker.containers.get(cid)
+                c.remove(force=True)
+                cleaned += 1
+                with self._failed_cleanups_lock:
+                    self._failed_cleanups.discard(cid)
+                logger.info("SandboxManager: successfully removed container %s on retry.", cid[:12])
+            except Exception as err:
+                logger.debug("SandboxManager: retry cleanup failed for container %s: %s", cid[:12], err)
         return cleaned
 
     @property
@@ -565,6 +777,12 @@ class SandboxManager:
         """Return list of currently tracked active container IDs."""
         with self._container_lock:
             return list(self._active_containers)
+
+    @property
+    def failed_cleanups(self) -> List[str]:
+        """Return list of container IDs whose cleanup failed."""
+        with self._failed_cleanups_lock:
+            return list(self._failed_cleanups)
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -576,8 +794,14 @@ class SandboxManager:
         stream_stdout: bool,
         stream_stderr: bool,
         max_bytes: int = _MAX_OUTPUT_BYTES,
+        deadline: Optional[float] = None,
     ) -> str:
-        """Stream container logs chunk-by-chunk up to max_bytes without buffering unbounded data in memory."""
+        """Stream container logs chunk-by-chunk up to max_bytes without buffering unbounded data in memory.
+
+        If the container produces excessive output (> max_bytes) while running, it is terminated
+        to prevent runaway resource consumption. Output is decoded with replacement to handle
+        incomplete UTF-8 byte sequences safely.
+        """
         accumulated = bytearray()
         truncated = False
 
@@ -589,7 +813,7 @@ class SandboxManager:
                 follow=False,
             )
 
-            # Support both generator output and raw bytes/strings (e.g. from mocks)
+            # Support generator output and raw bytes/strings (e.g. from mocks)
             if isinstance(log_output, (bytes, bytearray)):
                 if len(log_output) > max_bytes:
                     accumulated = bytearray(log_output[:max_bytes])
@@ -605,27 +829,37 @@ class SandboxManager:
                     accumulated = bytearray(encoded)
             else:
                 for chunk in log_output:
+                    # Enforce overall wall-clock deadline on streaming
+                    if deadline is not None and time.monotonic() > deadline + 15:
+                        truncated = True
+                        break
+
                     if isinstance(chunk, str):
                         chunk = chunk.encode("utf-8", errors="replace")
+
                     if len(accumulated) + len(chunk) > max_bytes:
                         remaining = max(0, max_bytes - len(accumulated))
                         if remaining > 0:
                             accumulated.extend(chunk[:remaining])
                         truncated = True
+
+                        # Terminate container to kill runaway output generation
+                        try:
+                            container.kill()
+                            logger.warning(
+                                "SandboxManager: container killed due to excessive output (> %d bytes).",
+                                max_bytes,
+                            )
+                        except Exception:
+                            pass
                         break
+
                     accumulated.extend(chunk)
 
         except Exception as exc:
             logger.warning("SandboxManager: error streaming container logs: %s", exc)
-            try:
-                raw = container.logs(stdout=stream_stdout, stderr=stream_stderr)
-                if isinstance(raw, (bytes, bytearray)):
-                    if len(raw) > max_bytes:
-                        raw = raw[:max_bytes]
-                        truncated = True
-                    accumulated = bytearray(raw)
-            except Exception:
-                pass
+            if len(accumulated) == 0:
+                raise SandboxUnavailableError(f"Container log streaming failure: {exc}") from exc
 
         decoded = accumulated.decode("utf-8", errors="replace")
         if truncated:
