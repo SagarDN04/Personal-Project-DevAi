@@ -9,66 +9,41 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { Modal } from '@/components/ui/Modal'
 import { useToast } from '@/components/ui/Toast'
 import { api } from '@/services/apiClient'
-import { useMutation } from '@tanstack/react-query'
-
-interface Project {
-  id: string
-  name: string
-  description: string
-  languages: string[]
-  frameworks: string[]
-  updatedAt: string
-  status: 'active' | 'completed' | 'indexed'
-}
-
-const INITIAL_PROJECTS: Project[] = [
-  {
-    id: 'demo-auth-service',
-    name: 'micro-auth-service',
-    description: 'FastAPI authentication & token lifecycle service with JWT and Redis blacklist.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: '12 mins ago',
-    status: 'active',
-  },
-  {
-    id: 'demo-ecommerce-api',
-    name: 'ecommerce-cart-engine',
-    description: 'High-throughput inventory and shopping cart state machine with AST indexing.',
-    languages: ['TypeScript', 'Python'],
-    frameworks: ['Node.js', 'Express', 'Jest'],
-    updatedAt: '2 hours ago',
-    status: 'indexed',
-  },
-  {
-    id: 'demo-analytics-worker',
-    name: 'event-stream-analyzer',
-    description: 'Batch event processor with circular dependency analysis & quality gate checks.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: 'Yesterday',
-    status: 'completed',
-  },
-]
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  ingestAndIndexRepository,
+  mergeUploadedAndDemoProjects,
+} from '@/features/projects/projectFixtures'
 
 export const ProjectsPage: React.FC = () => {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { addToast } = useToast()
   const [search, setSearch] = useState('')
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
 
+  const { data: uploadedRepos } = useQuery({
+    queryKey: ['repositories'],
+    queryFn: api.listRepositories,
+  })
+
+  const allProjects = mergeUploadedAndDemoProjects(uploadedRepos)
+
   const uploadMutation = useMutation({
-    mutationFn: (file: File) => api.uploadRepository(file),
-    onSuccess: (data) => {
+    mutationFn: (file: File) => ingestAndIndexRepository(file),
+    onSuccess: ({ repository, indexedOk, indexError }) => {
+      queryClient.invalidateQueries({ queryKey: ['repositories'] })
       addToast({
-        title: 'Repository Ingested & Analyzed',
-        message: `Indexed ${data.file_count} files for ${data.repository_name || data.name || 'repository'}.`,
-        type: 'success',
+        title: indexedOk ? 'Repository Ingested & AST Indexed' : 'Repository Uploaded',
+        message: indexedOk
+          ? `Analyzed and indexed ${repository.file_count} files for ${repository.repository_name || repository.name || 'repository'}.`
+          : `Analyzed ${repository.file_count} files (${indexError}).`,
+        type: indexedOk ? 'success' : 'warning',
       })
       setIsUploadModalOpen(false)
       setSelectedFile(null)
-      navigate(`/projects/${data.repository_id}/workspace`)
+      navigate(`/projects/${repository.repository_id}/workspace`)
     },
     onError: (err: any) => {
       addToast({
@@ -79,11 +54,12 @@ export const ProjectsPage: React.FC = () => {
     },
   })
 
-  const filteredProjects = INITIAL_PROJECTS.filter(
+  const filteredProjects = allProjects.filter(
     (p) =>
       p.name.toLowerCase().includes(search.toLowerCase()) ||
       p.description.toLowerCase().includes(search.toLowerCase()) ||
-      p.languages.some((l) => l.toLowerCase().includes(search.toLowerCase()))
+      p.languages.some((l) => l.toLowerCase().includes(search.toLowerCase())) ||
+      p.frameworks.some((f) => f.toLowerCase().includes(search.toLowerCase()))
   )
 
   return (
@@ -157,7 +133,7 @@ export const ProjectsPage: React.FC = () => {
                     }
                     size="sm"
                   >
-                    {proj.status}
+                    {proj.isDemo ? `${proj.status} • Demo` : proj.status}
                   </Badge>
                 </div>
 

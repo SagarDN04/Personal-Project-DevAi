@@ -65,7 +65,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     queryKey: ['code-index', projectId],
     queryFn: () => api.getCodeIndex(projectId),
     enabled: !isDemo && Boolean(repoData?.repository_id),
-    retry: 1,
+    retry: false,
   })
 
   // 3. Mutation to trigger AST indexing if not already indexed

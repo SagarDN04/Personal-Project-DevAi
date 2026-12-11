@@ -29,7 +29,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from app.agents.quality_gate import QualityGate
 from app.agents.result_analyzer import ResultAnalyzer
@@ -140,148 +140,304 @@ class TestRunnerAgent:
 
         # --- Atomic duplicate and race condition guard ---
         with self._lock:
+            if execution_id in self._in_progress_validations:
+                raise ValidationError(
+                    f"Validation is currently in progress for execution '{execution_id}'."
+                )
+            existing_entry = self._load_persisted_validation_for_execution(repository_id, execution_id)
+            if existing_entry is not None:
+                existing_path, existing_record = existing_entry
+                if existing_record.planned_task_id and not existing_record.validation_endpoint_consumed:
+                    existing_record.validation_endpoint_consumed = True
+                    existing_record.execution_status = execution_status
+                    existing_record.execution_scope = execution_scope
+                    self._persist_at(existing_path, existing_record)
+                    self._validated_executions.add(execution_id)
+                    logger.info(
+                        "TestRunnerAgent: reusing planned-task validation '%s' (task=%s) for execution '%s' without duplicate test execution.",
+                        existing_record.validation_id,
+                        existing_record.planned_task_id,
+                        execution_id,
+                    )
+                    return existing_record
+                raise ValidationError(
+                    f"Validation already exists for execution '{execution_id}'. "
+                    "Retrieve the existing report via GET /{repository_id}/{execution_id}/report."
+                )
             if execution_id in self._validated_executions:
                 raise ValidationError(
                     f"Validation already exists for execution '{execution_id}'. "
                     "Retrieve the existing report via GET /{repository_id}/{execution_id}/report."
                 )
-            if execution_id in self._in_progress_validations:
-                raise ValidationError(
-                    f"Validation is currently in progress for execution '{execution_id}'."
-                )
             # Atomically reserve execution_id
             self._in_progress_validations.add(execution_id)
 
         try:
-            # Check persistent storage on disk as additional multi-process defense
-            if self._has_persisted_validation(repository_id, execution_id):
-                raise ValidationError(
-                    f"Validation already exists for execution '{execution_id}'. "
-                    "Retrieve the existing report via GET /{repository_id}/{execution_id}/report."
-                )
-
-            validation_id = str(uuid.uuid4())
-            created_at = datetime.now(timezone.utc).isoformat()
-
-            # --- Detect framework ---
-            framework, command = self._detector.detect(execution_dir)
-
-            if framework == TestFramework.UNKNOWN:
-                record = self._build_record(
-                    validation_id=validation_id,
-                    repository_id=repository_id,
-                    execution_id=execution_id,
-                    framework=framework,
-                    command=command,
-                    exit_code=None,
-                    timed_out=False,
-                    stdout="",
-                    stderr="No recognised test framework found in execution workspace.",
-                    parsed=ParsedTestResult(is_complete=False),
-                    decision=QualityGateDecision.INCOMPLETE,
-                    execution_status=execution_status,
-                    execution_scope=execution_scope,
-                    duration=None,
-                    docker_image=None,
-                    created_at=created_at,
-                    notes=notes,
-                    blocked_reason=None,
-                )
-                self._persist(repository_id, record)
-                with self._lock:
-                    self._validated_executions.add(execution_id)
-                return record
-
-            # --- Sandbox execution ---
-            sandbox_blocked = False
-            blocked_reason: Optional[str] = None
-            exit_code: Optional[int] = None
-            timed_out = False
-            stdout = ""
-            stderr = ""
-            duration: Optional[float] = None
-            docker_image: Optional[str] = None
-
-            try:
-                mgr = SandboxManager()
-                result = mgr.run(
-                    workspace_path=execution_dir,
-                    command=command,
-                    framework=framework,
-                    execution_id=execution_id,
-                )
-                exit_code = result.exit_code
-                timed_out = result.timed_out
-                stdout = result.stdout
-                stderr = result.stderr
-                duration = result.duration_seconds
-                docker_image = result.docker_image
-            except SandboxUnavailableError as exc:
-                sandbox_blocked = True
-                blocked_reason = str(exc)
-                logger.warning("TestRunnerAgent: sandbox unavailable: %s", exc)
-
-            # --- Parse results (exit code 0 must remain 0, not masked to 1) ---
-            analyzed_exit_code = exit_code if exit_code is not None else 1
-            parsed = self._analyzer.analyze(framework, stdout, stderr, analyzed_exit_code)
-
-            # --- Quality gate ---
-            decision = self._gate.evaluate(
-                parsed=parsed,
-                exit_code=exit_code,
-                sandbox_blocked=sandbox_blocked,
-                framework=framework,
+            record = self._execute_pipeline(
+                repository_id=repository_id,
+                execution_id=execution_id,
+                execution_dir=execution_dir,
                 execution_status=execution_status,
+                execution_scope=execution_scope,
+                notes=notes,
+                planned_task_id=None,
+                validation_endpoint_consumed=True,
+            )
+            with self._lock:
+                self._validated_executions.add(execution_id)
+            return record
+        finally:
+            with self._lock:
+                self._in_progress_validations.discard(execution_id)
+
+    def run_task_validation(
+        self,
+        repository_id: str,
+        execution_id: str,
+        task_id: str,
+        pre_validation_status: ExecutionStatus = ExecutionStatus.COMPLETED,
+        notes: Optional[str] = None,
+    ) -> ValidationRecord:
+        """Execute tests for a planned Testing Agent task on an active execution workspace.
+
+        Uses the exact same TestCommandDetector -> SandboxManager -> ResultAnalyzer ->
+        QualityGate pipeline as run_validation(), without blocking on GENERATING status.
+        Marks the record as claimable once by the subsequent validation endpoint so
+        test execution is not duplicated.
+        """
+        self._validate_identifier(repository_id, "repository_id")
+        self._validate_identifier(execution_id, "execution_id")
+
+        workspace_root = self._get_workspace_root(repository_id)
+        executions_dir = (workspace_root / "executions").resolve()
+        execution_dir = (executions_dir / execution_id).resolve()
+
+        try:
+            execution_dir.relative_to(executions_dir)
+        except ValueError:
+            raise ValidationError(
+                f"Path traversal detected in execution_id: '{execution_id}'."
             )
 
-            # --- LLM explanation (optional, post-decision, NEVER influences decision) ---
-            llm_explanation: Optional[str] = None
-            if not sandbox_blocked and self.settings.is_groq_configured:
-                try:
-                    llm_explanation = self._analyzer.generate_explanation(
-                        parsed, framework, self.llm_service
-                    )
-                except Exception as exc:
-                    logger.warning("TestRunnerAgent: LLM explanation skipped: %s", exc)
+        if execution_dir == executions_dir or not execution_dir.is_dir():
+            raise FileNotFoundError(
+                f"Execution '{execution_id}' workspace not found."
+            )
 
-            # --- Build and persist record ---
+        # Cross-validate execution state matches identifiers (allows GENERATING during active run)
+        self._load_execution_state(execution_dir, execution_id, repository_id=repository_id)
+        execution_scope = (
+            "PARTIAL"
+            if pre_validation_status == ExecutionStatus.PARTIALLY_COMPLETED
+            else "FULL"
+        )
+
+        with self._lock:
+            if execution_id in self._in_progress_validations:
+                raise ValidationError(
+                    f"Validation is currently in progress for execution '{execution_id}'."
+                )
+            self._in_progress_validations.add(execution_id)
+
+        try:
+            # Replace any prior planned-task validation record for this execution (e.g. multiple test stages)
+            prior = self._load_persisted_validation_for_execution(repository_id, execution_id)
+            if prior is not None:
+                prior_path, prior_rec = prior
+                if prior_rec.planned_task_id is not None:
+                    try:
+                        prior_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            record = self._execute_pipeline(
+                repository_id=repository_id,
+                execution_id=execution_id,
+                execution_dir=execution_dir,
+                execution_status=pre_validation_status,
+                execution_scope=execution_scope,
+                notes=notes or f"Planned Testing Agent task {task_id}",
+                planned_task_id=task_id,
+                validation_endpoint_consumed=False,
+            )
+            with self._lock:
+                self._validated_executions.add(execution_id)
+            return record
+        finally:
+            with self._lock:
+                self._in_progress_validations.discard(execution_id)
+
+    def sync_execution_outcome(
+        self,
+        repository_id: str,
+        execution_id: str,
+        final_status: ExecutionStatus,
+    ) -> Optional[ValidationRecord]:
+        """Synchronize final ExecutionStatus and QualityGate onto a planned-task validation record."""
+        self._validate_identifier(repository_id, "repository_id")
+        self._validate_identifier(execution_id, "execution_id")
+        entry = self._load_persisted_validation_for_execution(repository_id, execution_id)
+        if entry is None:
+            return None
+        path, record = entry
+        if record.execution_status == final_status:
+            return record
+
+        record.execution_status = final_status
+        record.execution_scope = (
+            "PARTIAL"
+            if final_status == ExecutionStatus.PARTIALLY_COMPLETED
+            else "FULL"
+        )
+        # Re-evaluate QualityGate cleanly with final execution_status if tests weren't UNKNOWN
+        if record.framework != TestFramework.UNKNOWN:
+            record.quality_gate_decision = self._gate.evaluate(
+                parsed=record.parsed_result,
+                exit_code=record.exit_code,
+                sandbox_blocked=record.blocked_reason is not None,
+                framework=record.framework,
+                execution_status=final_status,
+                oom_killed=record.oom_killed,
+                timed_out=record.timed_out,
+            )
+        self._persist_at(path, record)
+        return record
+
+    def _execute_pipeline(
+        self,
+        *,
+        repository_id: str,
+        execution_id: str,
+        execution_dir: Path,
+        execution_status: ExecutionStatus,
+        execution_scope: str,
+        notes: Optional[str],
+        planned_task_id: Optional[str],
+        validation_endpoint_consumed: bool,
+    ) -> ValidationRecord:
+        validation_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc).isoformat()
+
+        # --- Detect framework ---
+        framework, command = self._detector.detect(execution_dir)
+
+        if framework == TestFramework.UNKNOWN:
             record = self._build_record(
                 validation_id=validation_id,
                 repository_id=repository_id,
                 execution_id=execution_id,
                 framework=framework,
                 command=command,
-                exit_code=exit_code,
-                timed_out=timed_out,
-                stdout=stdout,
-                stderr=stderr,
-                parsed=parsed,
-                decision=decision,
+                exit_code=None,
+                timed_out=False,
+                stdout="",
+                stderr="No recognised test framework found in execution workspace.",
+                parsed=ParsedTestResult(is_complete=False),
+                decision=QualityGateDecision.INCOMPLETE,
                 execution_status=execution_status,
                 execution_scope=execution_scope,
-                duration=duration,
-                docker_image=docker_image,
+                duration=None,
+                docker_image=None,
                 created_at=created_at,
                 notes=notes,
-                blocked_reason=blocked_reason,
+                blocked_reason=None,
+                planned_task_id=planned_task_id,
+                validation_endpoint_consumed=validation_endpoint_consumed,
             )
-            record.llm_explanation = llm_explanation
             record.completed_at = datetime.now(timezone.utc).isoformat()
-
             self._persist(repository_id, record)
-            with self._lock:
-                self._validated_executions.add(execution_id)
-
-            logger.info(
-                "TestRunnerAgent: validation '%s' complete — decision=%s.",
-                validation_id,
-                decision.value,
-            )
             return record
 
-        finally:
-            with self._lock:
-                self._in_progress_validations.discard(execution_id)
+        # --- Sandbox execution ---
+        sandbox_blocked = False
+        blocked_reason: Optional[str] = None
+        exit_code: Optional[int] = None
+        timed_out = False
+        oom_killed = False
+        stdout = ""
+        stderr = ""
+        duration: Optional[float] = None
+        docker_image: Optional[str] = None
+
+        try:
+            mgr = SandboxManager()
+            result = mgr.run(
+                workspace_path=execution_dir,
+                command=command,
+                framework=framework,
+                execution_id=execution_id,
+            )
+            exit_code = result.exit_code
+            timed_out = getattr(result, "timed_out", False) is True
+            oom_killed = getattr(result, "oom_killed", False) is True
+            stdout = result.stdout
+            stderr = result.stderr
+            duration = result.duration_seconds
+            docker_image = result.docker_image
+        except SandboxUnavailableError as exc:
+            sandbox_blocked = True
+            blocked_reason = str(exc)
+            logger.warning("TestRunnerAgent: sandbox unavailable: %s", exc)
+
+        # --- Parse results (exit code 0 must remain 0, not masked to 1) ---
+        analyzed_exit_code = exit_code if exit_code is not None else 1
+        parsed = self._analyzer.analyze(framework, stdout, stderr, analyzed_exit_code)
+
+        # --- Quality gate ---
+        decision = self._gate.evaluate(
+            parsed=parsed,
+            exit_code=exit_code,
+            sandbox_blocked=sandbox_blocked,
+            framework=framework,
+            execution_status=execution_status,
+            oom_killed=oom_killed,
+            timed_out=timed_out,
+        )
+
+        # --- LLM explanation (optional, post-decision, NEVER influences decision) ---
+        llm_explanation: Optional[str] = None
+        if not sandbox_blocked and self.settings.is_groq_configured:
+            try:
+                llm_explanation = self._analyzer.generate_explanation(
+                    parsed, framework, self.llm_service
+                )
+            except Exception as exc:
+                logger.warning("TestRunnerAgent: LLM explanation skipped: %s", exc)
+
+        # --- Build and persist record ---
+        record = self._build_record(
+            validation_id=validation_id,
+            repository_id=repository_id,
+            execution_id=execution_id,
+            framework=framework,
+            command=command,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            oom_killed=oom_killed,
+            stdout=stdout,
+            stderr=stderr,
+            parsed=parsed,
+            decision=decision,
+            execution_status=execution_status,
+            execution_scope=execution_scope,
+            duration=duration,
+            docker_image=docker_image,
+            created_at=created_at,
+            notes=notes,
+            blocked_reason=blocked_reason,
+            planned_task_id=planned_task_id,
+            validation_endpoint_consumed=validation_endpoint_consumed,
+        )
+        record.llm_explanation = llm_explanation
+        record.completed_at = datetime.now(timezone.utc).isoformat()
+
+        self._persist(repository_id, record)
+        logger.info(
+            "TestRunnerAgent: validation '%s' complete — decision=%s.",
+            validation_id,
+            decision.value,
+        )
+        return record
 
     def get_validation(self, repository_id: str, validation_id: str) -> ValidationRecord:
         """Load a validation record by its validation_id.
@@ -418,24 +574,33 @@ class TestRunnerAgent:
     def _validation_path(self, repository_id: str, validation_id: str) -> Path:
         return self._validations_dir(repository_id) / f"{validation_id}.json"
 
-    def _has_persisted_validation(self, repository_id: str, execution_id: str) -> bool:
-        """Check if a validation record for execution_id already exists on disk."""
+    def _load_persisted_validation_for_execution(
+        self, repository_id: str, execution_id: str
+    ) -> Optional[Tuple[Path, ValidationRecord]]:
+        """Load the persisted validation record and path for execution_id, if present."""
         validations_dir = self._validations_dir(repository_id)
         if validations_dir.is_dir():
-            for path in validations_dir.glob("*.json"):
+            for path in sorted(validations_dir.glob("*.json")):
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if data.get("execution_id") == execution_id:
-                        return True
+                    record = self._load_record(path)
+                    if record.execution_id == execution_id:
+                        return path, record
                 except Exception:
                     continue
-        return False
+        return None
 
-    def _persist(self, repository_id: str, record: ValidationRecord) -> None:
-        path = self._validation_path(repository_id, record.validation_id)
+    def _has_persisted_validation(self, repository_id: str, execution_id: str) -> bool:
+        """Check if a validation record for execution_id already exists on disk."""
+        return self._load_persisted_validation_for_execution(repository_id, execution_id) is not None
+
+    def _persist_at(self, path: Path, record: ValidationRecord) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as f:
             json.dump(record.model_dump(), f, indent=2, default=str)
+
+    def _persist(self, repository_id: str, record: ValidationRecord) -> None:
+        path = self._validation_path(repository_id, record.validation_id)
+        self._persist_at(path, record)
         logger.debug("TestRunnerAgent: persisted validation record '%s'.", record.validation_id)
 
     def _load_record(self, path: Path) -> ValidationRecord:
@@ -482,6 +647,9 @@ class TestRunnerAgent:
         blocked_reason,
         execution_status: ExecutionStatus = ExecutionStatus.COMPLETED,
         execution_scope: str = "FULL",
+        oom_killed: bool = False,
+        planned_task_id: Optional[str] = None,
+        validation_endpoint_consumed: bool = True,
     ) -> ValidationRecord:
         # Truncate output to 50_000 chars to stay within record size limits
         _TRUNC = 50_000
@@ -493,6 +661,7 @@ class TestRunnerAgent:
             command=command,
             exit_code=exit_code,
             timed_out=timed_out,
+            oom_killed=oom_killed,
             stdout=stdout[:_TRUNC],
             stderr=stderr[:_TRUNC],
             parsed_result=parsed,
@@ -504,6 +673,8 @@ class TestRunnerAgent:
             created_at=created_at,
             docker_image=docker_image,
             blocked_reason=blocked_reason,
+            planned_task_id=planned_task_id,
+            validation_endpoint_consumed=validation_endpoint_consumed,
         )
 
 

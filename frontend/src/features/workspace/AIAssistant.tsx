@@ -12,7 +12,7 @@ import {
 import { IconButton } from '@/components/ui/IconButton'
 import { Badge } from '@/components/ui/Badge'
 import { useToast } from '@/components/ui/Toast'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { api } from '@/services/apiClient'
 import { WorkspaceFile } from './types'
 
@@ -41,14 +41,24 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
   const [inputPrompt, setInputPrompt] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: 'welcome-msg',
-      sender: 'assistant',
-      text: `Hello! I am DevPilot AI, your autonomous software engineering assistant. I am connected to '${repoName || projectId}' and ready to assist with architecture analysis, task decomposition, and sandbox test validation.`,
-      timestamp: 'Ready',
-    },
-  ])
+  const createWelcomeMessage = (): Message => ({
+    id: 'welcome-msg',
+    sender: 'assistant',
+    text: `Hello! I am DevPilot AI, your autonomous software engineering assistant. I am connected to '${repoName || projectId}' and ready to assist with architecture analysis, task decomposition, and sandbox test validation.`,
+    timestamp: 'Ready',
+  })
+
+  const [messages, setMessages] = useState<Message[]>([createWelcomeMessage()])
+
+  const { data: health } = useQuery({
+    queryKey: ['system-health'],
+    queryFn: api.getHealth,
+  })
+
+  // Reset conversation context when switching repositories
+  useEffect(() => {
+    setMessages([createWelcomeMessage()])
+  }, [projectId, repoName])
 
   // Scroll to bottom on new messages
   useEffect(() => {
@@ -170,8 +180,8 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
           </div>
         </div>
 
-        <Badge variant="success" size="sm">
-          ONLINE
+        <Badge variant={health?.groq_configured ? 'success' : 'warning'} size="sm">
+          {health?.groq_configured ? 'ONLINE' : 'STANDBY'}
         </Badge>
       </div>
 

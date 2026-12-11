@@ -61,25 +61,53 @@ _UNITTEST_FAILED_RE = re.compile(
 )
 _UNITTEST_SKIPPED_RE = re.compile(r"(?P<skipped>\d+)\s+skip", re.IGNORECASE)
 
-# npm/jest: "Tests:       5 passed, 2 failed, 1 skipped, 8 total"
+# Jest: line-anchored "Tests:       5 passed, 2 failed, 1 skipped, 8 total" (never matches "Test Suites:")
+_JEST_TESTS_LINE_RE = re.compile(r"^\s*Tests:\s+(?P<body>.+)$", re.MULTILINE | re.IGNORECASE)
 _JEST_SUMMARY_RE = re.compile(
-    r"Tests:\s+"
+    r"^\s*Tests:\s+"
     r"(?:(?P<failed>\d+)\s+failed,\s*)?"
     r"(?:(?P<skipped>\d+)\s+skipped,\s*)?"
     r"(?:(?P<passed>\d+)\s+passed,\s*)?"
     r"(?P<total>\d+)\s+total",
-    re.IGNORECASE,
+    re.MULTILINE | re.IGNORECASE,
 )
+# Vitest: line-anchored "Tests  1 failed | 1 passed | 1 skipped (3)" (never matches "Test Files")
+_VITEST_TESTS_LINE_RE = re.compile(
+    r"^\s*Tests\s+(?P<body>.+?)\s*(?:\((?P<total>\d+)\))?\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_VITEST_ERRORS_LINE_RE = re.compile(
+    r"^\s*Errors\s+(?P<errors>\d+)\s+errors?\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_COUNT_TOKEN_RE = re.compile(r"(?P<count>\d+)\s+(?P<label>passed|failed|skipped|pending|todo|errors?)\b", re.IGNORECASE)
+
 # Also handle "X passing" / "X failing" (Mocha style)
 _MOCHA_PASS_RE = re.compile(r"(?P<passed>\d+)\s+passing", re.IGNORECASE)
 _MOCHA_FAIL_RE = re.compile(r"(?P<failed>\d+)\s+failing", re.IGNORECASE)
 
-# Maven: "Tests run: 5, Failures: 2, Errors: 1, Skipped: 0"
+# Node built-in test runner TAP summary: "# tests 2", "# pass 2", "# fail 0", "# skipped 0"
+_NODE_TAP_TESTS_RE = re.compile(r"^#\s+tests\s+(?P<total>\d+)", re.MULTILINE)
+_NODE_TAP_PASS_RE = re.compile(r"^#\s+pass\s+(?P<passed>\d+)", re.MULTILINE)
+_NODE_TAP_FAIL_RE = re.compile(r"^#\s+fail\s+(?P<failed>\d+)", re.MULTILINE)
+_NODE_TAP_SKIP_RE = re.compile(r"^#\s+skipped\s+(?P<skipped>\d+)", re.MULTILINE)
+
+# Maven: per-class or generic "Tests run: 5, Failures: 2, Errors: 1, Skipped: 0"
 _MAVEN_SUMMARY_RE = re.compile(
     r"Tests\s+run:\s*(?P<total>\d+),\s*"
     r"Failures:\s*(?P<failures>\d+),\s*"
     r"Errors:\s*(?P<errors>\d+),\s*"
     r"Skipped:\s*(?P<skipped>\d+)",
+    re.IGNORECASE,
+)
+# Maven Surefire module aggregate summary line (excludes per-class ", Time elapsed: ... -- in Class")
+_MAVEN_AGGREGATE_SUMMARY_RE = re.compile(
+    r"^\s*(?:\[(?:INFO|ERROR|WARNING)\]\s*)?"
+    r"(?:Results\s*:\s*)?"
+    r"Tests\s+run:\s*(?P<total>\d+),\s*"
+    r"Failures:\s*(?P<failures>\d+),\s*"
+    r"Errors:\s*(?P<errors>\d+),\s*"
+    r"Skipped:\s*(?P<skipped>\d+)\s*$",
     re.IGNORECASE,
 )
 
@@ -130,6 +158,8 @@ class ResultAnalyzer:
             TestFramework.PYTEST: self._parse_pytest,
             TestFramework.UNITTEST: self._parse_unittest,
             TestFramework.NPM_TEST: self._parse_npm,
+            TestFramework.JEST: self._parse_jest,
+            TestFramework.VITEST: self._parse_vitest,
             TestFramework.MAVEN: self._parse_maven,
             TestFramework.GRADLE: self._parse_gradle,
         }
@@ -275,24 +305,118 @@ class ResultAnalyzer:
             )
         return ParsedTestResult(is_complete=False)
 
-    def _parse_npm(self, text: str, exit_code: int) -> ParsedTestResult:
-        """Parse Jest (default npm test) or Mocha output."""
-        # Jest style
-        m = _JEST_SUMMARY_RE.search(text)
-        if m:
-            total = int(m.group("total") or 0)
-            failed = int(m.group("failed") or 0)
-            skipped = int(m.group("skipped") or 0)
-            passed = int(m.group("passed") or 0)
-            if passed == 0 and total > 0:
-                passed = max(0, total - failed - skipped)
+    @staticmethod
+    def _extract_test_line_counts(body: str) -> Optional[tuple[int, int, int, int]]:
+        """Extract (passed, failed, skipped, errors) tokens from a Tests summary body."""
+        passed = 0
+        failed = 0
+        skipped = 0
+        errors = 0
+        matched = False
+        for tok in _COUNT_TOKEN_RE.finditer(body):
+            matched = True
+            count = int(tok.group("count"))
+            label = tok.group("label").lower()
+            if label == "passed":
+                passed += count
+            elif label == "failed":
+                failed += count
+            elif label in ("skipped", "pending", "todo"):
+                skipped += count
+            elif label in ("error", "errors"):
+                errors += count
+        return (passed, failed, skipped, errors) if matched else None
+
+    def _parse_jest(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse Jest output deterministically from the authoritative final Tests: summary line.
+
+        Ignores 'Test Suites:' counts and avoids double-counting duplicate summaries.
+        """
+        matches = list(_JEST_TESTS_LINE_RE.finditer(text))
+        if not matches:
+            return ParsedTestResult(is_complete=False)
+
+        # Use the last authoritative Jest 'Tests:' summary line (never sum duplicates)
+        body = matches[-1].group("body")
+        counts = self._extract_test_line_counts(body)
+        total_match = re.search(r"(?P<total>\d+)\s+total\b", body, re.IGNORECASE)
+
+        if counts is None and total_match is None:
+            return ParsedTestResult(is_complete=False)
+
+        passed, failed, skipped, errors = counts or (0, 0, 0, 0)
+        if total_match is not None:
+            total = int(total_match.group("total"))
+            if passed == 0 and total > (failed + skipped + errors):
+                passed = max(0, total - failed - skipped - errors)
+
+        return ParsedTestResult(
+            passed=passed,
+            failed=failed,
+            errors=errors,
+            skipped=skipped,
+            is_complete=True,
+        )
+
+    def _parse_vitest(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse Vitest output deterministically from the authoritative final Tests summary line.
+
+        Ignores 'Test Files' counts and avoids double-counting duplicate summaries.
+        """
+        matches = list(_VITEST_TESTS_LINE_RE.finditer(text))
+        err_matches = list(_VITEST_ERRORS_LINE_RE.finditer(text))
+        unhandled_errors = int(err_matches[-1].group("errors")) if err_matches else 0
+
+        if not matches:
+            if unhandled_errors > 0:
+                return ParsedTestResult(errors=unhandled_errors, is_complete=True)
+            return ParsedTestResult(is_complete=False)
+
+        # Evaluate last valid Tests line (never double-counting duplicate/repeated summaries)
+        last = matches[-1]
+        body = last.group("body").strip()
+        if body.lower() == "no tests":
             return ParsedTestResult(
-                passed=passed,
-                failed=failed,
-                errors=0,
-                skipped=skipped,
+                passed=0, failed=0, errors=unhandled_errors, skipped=0, is_complete=True
+            )
+
+        counts = self._extract_test_line_counts(body)
+        if counts is None:
+            if unhandled_errors > 0:
+                return ParsedTestResult(errors=unhandled_errors, is_complete=True)
+            return ParsedTestResult(is_complete=False)
+
+        passed, failed, skipped, line_errors = counts
+        return ParsedTestResult(
+            passed=passed,
+            failed=failed,
+            errors=line_errors + unhandled_errors,
+            skipped=skipped,
+            is_complete=True,
+        )
+
+    def _parse_npm(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse Native Node.js TAP output (with Jest/Vitest/Mocha compatibility)."""
+        # Node built-in runner (node --test) TAP summary — take last summary block to avoid double-counting
+        tap_totals = list(_NODE_TAP_TESTS_RE.finditer(text))
+        if tap_totals:
+            tap_passes = list(_NODE_TAP_PASS_RE.finditer(text))
+            tap_fails = list(_NODE_TAP_FAIL_RE.finditer(text))
+            tap_skips = list(_NODE_TAP_SKIP_RE.finditer(text))
+            return ParsedTestResult(
+                passed=int(tap_passes[-1].group("passed")) if tap_passes else 0,
+                failed=int(tap_fails[-1].group("failed")) if tap_fails else 0,
+                skipped=int(tap_skips[-1].group("skipped")) if tap_skips else 0,
                 is_complete=True,
             )
+
+        jest_res = self._parse_jest(text, exit_code)
+        if jest_res.is_complete:
+            return jest_res
+
+        vitest_res = self._parse_vitest(text, exit_code)
+        if vitest_res.is_complete:
+            return vitest_res
 
         # Mocha style
         m_pass = _MOCHA_PASS_RE.search(text)
@@ -307,32 +431,47 @@ class ResultAnalyzer:
         return ParsedTestResult(is_complete=False)
 
     def _parse_maven(self, text: str, exit_code: int) -> ParsedTestResult:
-        """Parse Maven Surefire test output."""
-        # Accumulate across multiple modules
-        total_passed = 0
-        total_failed = 0
-        total_errors = 0
-        total_skipped = 0
+        """Parse Maven Surefire test output without double-counting class vs aggregate lines."""
+        committed_counts = [0, 0, 0, 0]  # passed, failed, errors, skipped
+        pending_class_counts = [0, 0, 0, 0]
         found = False
 
-        for m in _MAVEN_SUMMARY_RE.finditer(text):
-            found = True
-            run = int(m.group("total") or 0)
-            failures = int(m.group("failures") or 0)
-            errors = int(m.group("errors") or 0)
-            skipped = int(m.group("skipped") or 0)
-            passed = max(0, run - failures - errors - skipped)
-            total_passed += passed
-            total_failed += failures
-            total_errors += errors
-            total_skipped += skipped
+        for line in text.splitlines():
+            agg = _MAVEN_AGGREGATE_SUMMARY_RE.match(line)
+            if agg:
+                found = True
+                run = int(agg.group("total") or 0)
+                failures = int(agg.group("failures") or 0)
+                errors = int(agg.group("errors") or 0)
+                skipped = int(agg.group("skipped") or 0)
+                passed = max(0, run - failures - errors - skipped)
+                committed_counts[0] += passed
+                committed_counts[1] += failures
+                committed_counts[2] += errors
+                committed_counts[3] += skipped
+                # Aggregate Results summary supersedes preceding per-class lines in this module
+                pending_class_counts = [0, 0, 0, 0]
+                continue
+
+            cls_match = _MAVEN_SUMMARY_RE.search(line)
+            if cls_match:
+                found = True
+                run = int(cls_match.group("total") or 0)
+                failures = int(cls_match.group("failures") or 0)
+                errors = int(cls_match.group("errors") or 0)
+                skipped = int(cls_match.group("skipped") or 0)
+                passed = max(0, run - failures - errors - skipped)
+                pending_class_counts[0] += passed
+                pending_class_counts[1] += failures
+                pending_class_counts[2] += errors
+                pending_class_counts[3] += skipped
 
         if found:
             return ParsedTestResult(
-                passed=total_passed,
-                failed=total_failed,
-                errors=total_errors,
-                skipped=total_skipped,
+                passed=committed_counts[0] + pending_class_counts[0],
+                failed=committed_counts[1] + pending_class_counts[1],
+                errors=committed_counts[2] + pending_class_counts[2],
+                skipped=committed_counts[3] + pending_class_counts[3],
                 is_complete=True,
             )
         return ParsedTestResult(is_complete=False)

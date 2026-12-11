@@ -8,7 +8,10 @@ import type {
   ExecutionPlanResponse,
   PlanApprovalResponse,
   ExecutionResponse,
+  ExecutionStatusResponse,
+  RollbackResponse,
   ValidationResponse,
+  ValidationReportResponse,
 } from '@/types/api'
 
 export const apiClient = axios.create({
@@ -16,7 +19,7 @@ export const apiClient = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 30000,
+  timeout: 120000,
 })
 
 export const api = {
@@ -45,6 +48,11 @@ export const api = {
         },
       }
     )
+    return data
+  },
+
+  listRepositories: async (): Promise<RepositoryAnalysisResponse[]> => {
+    const { data } = await apiClient.get<RepositoryAnalysisResponse[]>('/api/repository')
     return data
   },
 
@@ -106,13 +114,13 @@ export const api = {
     return data
   },
 
-  getExecution: async (repoId: string, execId: string): Promise<ExecutionResponse> => {
-    const { data } = await apiClient.get<ExecutionResponse>(`/api/execution/${repoId}/${execId}`)
+  getExecution: async (repoId: string, execId: string): Promise<ExecutionStatusResponse> => {
+    const { data } = await apiClient.get<ExecutionStatusResponse>(`/api/execution/${repoId}/${execId}`)
     return data
   },
 
-  rollbackExecution: async (repoId: string, execId: string): Promise<any> => {
-    const { data } = await apiClient.post(`/api/execution/${repoId}/${execId}/rollback`)
+  rollbackExecution: async (repoId: string, execId: string): Promise<RollbackResponse> => {
+    const { data } = await apiClient.post<RollbackResponse>(`/api/execution/${repoId}/${execId}/rollback`)
     return data
   },
 
@@ -129,8 +137,8 @@ export const api = {
     return data
   },
 
-  getValidationReport: async (repoId: string, execId: string): Promise<ValidationResponse> => {
-    const { data } = await apiClient.get<ValidationResponse>(
+  getValidationReport: async (repoId: string, execId: string): Promise<ValidationReportResponse> => {
+    const { data } = await apiClient.get<ValidationReportResponse>(
       `/api/validation/${repoId}/${execId}/report`
     )
     return data

@@ -164,12 +164,33 @@ export interface PlanApprovalResponse {
 }
 
 // --- Execution Types ---
+export interface PatchValidationResult {
+  task_id: string
+  target_file: string
+  change_type: 'CREATE' | 'MODIFY' | 'DELETE' | string
+  status: 'VALID' | 'INVALID' | 'REJECTED' | string
+  rejection_reason?: string | null
+  warnings?: string[]
+  validated_at?: string
+}
+
 export interface TaskExecutionResult {
   task_id: string
   task_title?: string
-  status: string
+  status:
+    | 'PENDING'
+    | 'GENERATING'
+    | 'VALIDATING'
+    | 'APPLYING'
+    | 'COMPLETED'
+    | 'FAILED'
+    | 'SKIPPED'
+    | string
   changes_applied?: string[]
-  error_message?: string
+  validation_results?: PatchValidationResult[]
+  error_message?: string | null
+  started_at?: string | null
+  completed_at?: string | null
 }
 
 export interface ExecutionResponse {
@@ -195,10 +216,37 @@ export interface ExecutionResponse {
   failed_tasks: number
   skipped_tasks?: number
   duration_seconds?: number
-  error_message?: string
+  error_message?: string | null
   rollback_available?: boolean
-  started_at?: string
-  completed_at?: string
+  started_at?: string | null
+  completed_at?: string | null
+}
+
+export interface ExecutionStatusResponse {
+  execution_id: string
+  plan_id: string
+  repository_id: string
+  status: ExecutionResponse['status']
+  total_tasks: number
+  completed_tasks: number
+  failed_tasks: number
+  files_changed: number
+  can_rollback: boolean
+  started_at?: string | null
+  completed_at?: string | null
+}
+
+export interface RollbackResponse {
+  execution_id: string
+  plan_id: string
+  repository_id: string
+  rollback_status: 'ROLLED_BACK' | 'PARTIAL_ROLLBACK' | 'ROLLBACK_FAILED' | string
+  status?: string | null
+  files_restored: string[]
+  files_removed: string[]
+  errors: string[]
+  rolled_back_at: string
+  message: string
 }
 
 // --- Validation & Quality Gate Types ---
@@ -211,21 +259,45 @@ export interface ParsedTestResult {
   is_complete: boolean
 }
 
+export type TestFrameworkId =
+  | 'pytest'
+  | 'unittest'
+  | 'npm_test'
+  | 'jest'
+  | 'vitest'
+  | 'maven'
+  | 'gradle'
+  | 'unknown'
+  | string
+
 export interface ValidationResponse {
   validation_id: string
   repository_id: string
   execution_id: string
   quality_gate_decision: 'PASSED' | 'FAILED' | 'BLOCKED' | 'INCOMPLETE'
   decision?: 'PASSED' | 'FAILED' | 'BLOCKED' | 'INCOMPLETE'
-  framework: 'pytest' | 'unittest' | 'npm_test' | 'maven' | 'gradle' | 'unknown' | string
+  framework: TestFrameworkId
   parsed_result: ParsedTestResult
   test_results?: ParsedTestResult
   execution_status?: string
   execution_scope?: string
-  duration_seconds?: number
+  duration_seconds?: number | null
   created_at: string
-  completed_at?: string
+  completed_at?: string | null
   message?: string
-  llm_explanation?: string
-  blocked_reason?: string
+  llm_explanation?: string | null
+  blocked_reason?: string | null
+  timed_out?: boolean
+  oom_killed?: boolean
+}
+
+export interface ValidationReportResponse extends ValidationResponse {
+  command?: string[]
+  exit_code?: number | null
+  timed_out: boolean
+  oom_killed: boolean
+  stdout: string
+  stderr: string
+  run_notes?: string | null
+  docker_image?: string | null
 }

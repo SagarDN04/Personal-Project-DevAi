@@ -22,7 +22,7 @@ import json
 import shutil
 import uuid
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
@@ -47,7 +47,17 @@ from app.schemas.planning_schema import (
     RepositoryContext,
 )
 from app.services.code_indexer import CodeIndexer
-from app.services.llm_service import LLMService, get_llm_service
+from app.services.llm_service import LLMService, LLMServiceException, get_llm_service
+
+
+@pytest.fixture(autouse=True)
+def _mock_external_groq_in_planning_unit_tests():
+    """Keep planning regression tests deterministic and isolated from external Groq API."""
+    with patch(
+        "app.services.llm_service.LLMService.generate_response",
+        side_effect=LLMServiceException("Mocked offline Groq for deterministic planning tests"),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -204,10 +214,23 @@ def test_planning_agent_task_generation(mock_repo_workspace):
     assert tasks[0].assigned_agent in ["Code Analyst", "Developer Agent"]
     assert len(tasks[0].validation_criteria) > 0
 
-    # Test deterministic task generator directly
+    # Test deterministic task generator directly: test authoring -> Developer Agent, test execution -> Testing Agent
     det_tasks = planner._generate_deterministic_tasks("Add JWT authentication", ctx, analysis)
-    assert len(det_tasks) >= 4
+    assert len(det_tasks) >= 6
     assert det_tasks[0].assigned_agent == "Code Analyst"
+    author_tasks = [t for t in det_tasks if "Author" in t.title]
+    exec_test_tasks = [t for t in det_tasks if t.assigned_agent == "Testing Agent"]
+    assert author_tasks and all(t.assigned_agent == "Developer Agent" for t in author_tasks)
+    assert exec_test_tasks and all(
+        any(a.task_id in t.dependencies for a in author_tasks) for t in exec_test_tasks
+    )
+
+    generic_tasks = planner._generate_deterministic_tasks("Refactor calculator helpers", ctx, analysis)
+    gen_author = [t for t in generic_tasks if "tests/test_feature.py" in t.target_files and t.assigned_agent == "Developer Agent"]
+    gen_exec = [t for t in generic_tasks if t.assigned_agent == "Testing Agent"]
+    assert len(gen_author) == 1
+    assert len(gen_exec) == 1
+    assert gen_author[0].task_id in gen_exec[0].dependencies
 
 
 # --- 6. Task Dependency Validation ---
@@ -251,6 +274,42 @@ def test_task_dependency_validation():
     with pytest.raises(ValueError) as exc:
         router.validate_and_stage_tasks(circular_tasks)
     assert "Circular dependency" in str(exc.value)
+
+    # Self-dependency
+    self_dep_tasks = [
+        PlannedTask(
+            task_id="TASK-01",
+            title="Self step",
+            description="desc",
+            assigned_agent="Developer Agent",
+            expected_outcome="done",
+            dependencies=["TASK-01"],
+        )
+    ]
+    with pytest.raises(ValueError, match="depend on itself"):
+        router.validate_and_stage_tasks(self_dep_tasks)
+
+    # Duplicate task_id
+    dup_tasks = [
+        PlannedTask(
+            task_id="TASK-01",
+            title="First",
+            description="desc",
+            assigned_agent="Developer Agent",
+            expected_outcome="done",
+            dependencies=[],
+        ),
+        PlannedTask(
+            task_id="TASK-01",
+            title="Duplicate",
+            description="desc",
+            assigned_agent="Developer Agent",
+            expected_outcome="done",
+            dependencies=[],
+        ),
+    ]
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        router.validate_and_stage_tasks(dup_tasks)
 
 
 # --- 7. Task Router Assignment and Staging ---

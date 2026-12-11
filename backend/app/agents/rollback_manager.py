@@ -15,12 +15,22 @@ Safety invariants:
   rollback.
 """
 
+import hashlib
 import json
 import logging
-import shutil
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from app.agents.path_safety import (
+    assert_not_hardlinked,
+    is_symlink_or_reparse_point,
+    resolve_safe_workspace_target,
+    safe_delete_file,
+    safe_read_bytes,
+    safe_write_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +62,9 @@ class RollbackManager:
         self._backup_dir: Path = (
             self._workspace_root / _ROLLBACK_DIR_NAME / execution_id
         )
+        self._assert_backup_dir_safe()
         self._backup_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_backup_dir_safe()
 
         # Manifest tracking
         # "created": files that did not exist before execution (remove on rollback)
@@ -78,22 +90,28 @@ class RollbackManager:
             rel_path: Path relative to workspace_root.
         """
         self._assert_not_rolled_back()
-        resolved = self._safe_resolve(rel_path)
+        self._assert_backup_dir_safe()
 
         if rel_path in self._manifest["modified"]:
             logger.debug("Backup already exists for '%s'; skipping.", rel_path)
             return
 
-        if not resolved.exists():
+        try:
+            content = safe_read_bytes(
+                self._workspace_root, rel_path, error_cls=RollbackError
+            )
+        except FileNotFoundError as exc:
             raise RollbackError(
                 f"Cannot back up '{rel_path}': file does not exist. "
                 "Use record_before_create for new files."
-            )
+            ) from exc
 
         backup_key = self._make_backup_key(rel_path)
         backup_path = self._backup_dir / backup_key
         backup_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(resolved), str(backup_path))
+        if os.path.lexists(backup_path):
+            assert_not_hardlinked(backup_path, backup_key, error_cls=RollbackError)
+        backup_path.write_bytes(content)
         self._manifest["modified"][rel_path] = backup_key
         self._save_manifest()
         logger.debug("Backed up MODIFY target '%s' → '%s'.", rel_path, backup_key)
@@ -105,20 +123,26 @@ class RollbackManager:
             rel_path: Path relative to workspace_root.
         """
         self._assert_not_rolled_back()
-        resolved = self._safe_resolve(rel_path)
+        self._assert_backup_dir_safe()
 
         if rel_path in self._manifest["deleted"]:
             return
 
-        if not resolved.exists():
+        try:
+            content = safe_read_bytes(
+                self._workspace_root, rel_path, error_cls=RollbackError
+            )
+        except FileNotFoundError as exc:
             raise RollbackError(
                 f"Cannot back up '{rel_path}' for delete: file does not exist."
-            )
+            ) from exc
 
         backup_key = self._make_backup_key(rel_path, prefix="del")
         backup_path = self._backup_dir / backup_key
         backup_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(resolved), str(backup_path))
+        if os.path.lexists(backup_path):
+            assert_not_hardlinked(backup_path, backup_key, error_cls=RollbackError)
+        backup_path.write_bytes(content)
         self._manifest["deleted"][rel_path] = backup_key
         self._save_manifest()
         logger.debug("Backed up DELETE target '%s' → '%s'.", rel_path, backup_key)
@@ -158,48 +182,64 @@ class RollbackManager:
         files_removed: List[str] = []
         errors: List[str] = []
 
-        # 1. Restore modified files from backup
+        self._assert_backup_dir_safe()
+
+        # 1. Restore modified files from backup using TOCTOU-hardened safe_write_bytes
         for rel_path, backup_key in self._manifest["modified"].items():
             try:
-                target = self._safe_resolve(rel_path)
                 backup_path = self._backup_dir / backup_key
-                if not backup_path.exists():
+                if not backup_path.exists() or is_symlink_or_reparse_point(backup_path):
                     errors.append(
-                        f"Backup missing for modified file '{rel_path}': {backup_key}"
+                        f"Backup missing or unsafe for modified file '{rel_path}': {backup_key}"
                     )
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup_path), str(target))
+                safe_write_bytes(
+                    self._workspace_root,
+                    rel_path,
+                    backup_path.read_bytes(),
+                    create_parents=True,
+                    allow_existing=True,
+                    error_cls=RollbackError,
+                )
                 files_restored.append(rel_path)
                 logger.info("Restored modified file '%s'.", rel_path)
             except Exception as exc:
                 errors.append(f"Failed to restore '{rel_path}': {exc}")
                 logger.error("Rollback error restoring '%s': %s", rel_path, exc)
 
-        # 2. Restore deleted files from backup
+        # 2. Restore deleted files from backup using TOCTOU-hardened safe_write_bytes
         for rel_path, backup_key in self._manifest["deleted"].items():
             try:
-                target = self._safe_resolve(rel_path)
                 backup_path = self._backup_dir / backup_key
-                if not backup_path.exists():
+                if not backup_path.exists() or is_symlink_or_reparse_point(backup_path):
                     errors.append(
-                        f"Backup missing for deleted file '{rel_path}': {backup_key}"
+                        f"Backup missing or unsafe for deleted file '{rel_path}': {backup_key}"
                     )
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup_path), str(target))
+                safe_write_bytes(
+                    self._workspace_root,
+                    rel_path,
+                    backup_path.read_bytes(),
+                    create_parents=True,
+                    allow_existing=True,
+                    error_cls=RollbackError,
+                )
                 files_restored.append(rel_path)
                 logger.info("Restored deleted file '%s'.", rel_path)
             except Exception as exc:
                 errors.append(f"Failed to restore deleted file '{rel_path}': {exc}")
                 logger.error("Rollback error restoring deleted '%s': %s", rel_path, exc)
 
-        # 3. Remove created files
+        # 3. Remove created files using TOCTOU-hardened safe_delete_file
         for rel_path in self._manifest["created"]:
             try:
-                target = self._safe_resolve(rel_path)
-                if target.exists():
-                    target.unlink()
+                removed = safe_delete_file(
+                    self._workspace_root,
+                    rel_path,
+                    missing_ok=True,
+                    error_cls=RollbackError,
+                )
+                if removed:
                     files_removed.append(rel_path)
                     logger.info("Removed created file '%s' during rollback.", rel_path)
                 else:
@@ -246,7 +286,8 @@ class RollbackManager:
 
     def _load_or_init_manifest(self) -> None:
         manifest_path = self._backup_dir / _MANIFEST_FILENAME
-        if manifest_path.exists():
+        if os.path.lexists(manifest_path):
+            assert_not_hardlinked(manifest_path, _MANIFEST_FILENAME, error_cls=RollbackError)
             try:
                 with open(manifest_path, "r", encoding="utf-8") as f:
                     self._manifest = json.load(f)
@@ -262,7 +303,10 @@ class RollbackManager:
         self._save_manifest()
 
     def _save_manifest(self) -> None:
+        self._assert_backup_dir_safe()
         manifest_path = self._backup_dir / _MANIFEST_FILENAME
+        if os.path.lexists(manifest_path):
+            assert_not_hardlinked(manifest_path, _MANIFEST_FILENAME, error_cls=RollbackError)
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(self._manifest, f, indent=2)
 
@@ -270,23 +314,31 @@ class RollbackManager:
     # Path safety helpers
     # ------------------------------------------------------------------
 
+    def _assert_backup_dir_safe(self) -> None:
+        rollback_parent = self._workspace_root / _ROLLBACK_DIR_NAME
+        if is_symlink_or_reparse_point(self._workspace_root):
+            raise RollbackError("Symlink detected at workspace root during rollback.")
+        if is_symlink_or_reparse_point(rollback_parent):
+            raise RollbackError("Symlink detected at '_rollback' directory.")
+        if is_symlink_or_reparse_point(self._backup_dir):
+            raise RollbackError("Symlink detected at execution rollback backup directory.")
+
     def _safe_resolve(self, rel_path: str) -> Path:
-        """Resolve rel_path under workspace_root and verify containment."""
-        candidate = (self._workspace_root / rel_path).resolve()
-        ws_str = str(self._workspace_root)
-        cand_str = str(candidate)
-        if not (cand_str == ws_str or cand_str.startswith(ws_str + "\\")):
-            raise RollbackError(
-                f"Path escape blocked in rollback: '{rel_path}' resolves to "
-                f"'{cand_str}', which is outside workspace '{ws_str}'."
-            )
-        return candidate
+        """Resolve rel_path under workspace_root using cross-platform symlink-safe containment."""
+        return resolve_safe_workspace_target(
+            self._workspace_root,
+            rel_path,
+            check_existing_hardlink=True,
+            error_cls=RollbackError,
+        )
 
     @staticmethod
     def _make_backup_key(rel_path: str, prefix: str = "mod") -> str:
-        """Generate a unique backup filename that cannot contain path traversal."""
-        safe = rel_path.replace("/", "_").replace("\\", "_").replace("..", "__")
-        return f"{prefix}__{safe}"
+        """Generate a unique collision-resistant backup filename without traversal."""
+        norm = rel_path.replace("\\", "/")
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+        safe = norm.replace("/", "_").replace("..", "__")
+        return f"{prefix}__{digest}__{safe}"
 
     def _assert_not_rolled_back(self) -> None:
         if self._manifest.get("rolled_back"):

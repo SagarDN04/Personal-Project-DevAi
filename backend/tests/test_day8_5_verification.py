@@ -17,11 +17,25 @@ import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 import pytest
 from starlette.testclient import TestClient
 
 from app.main import app
 from app.core.config import get_settings
+from app.schemas.execution_schema import ChangeType, CodeChange
+from app.schemas.planning_schema import PlannedTask
+from app.services.llm_service import LLMServiceException
+
+
+@pytest.fixture(autouse=True)
+def _disable_live_groq_in_day8_5():
+    """Keep Day 8.5 QA verification deterministic and isolated from external Groq API."""
+    with patch(
+        "app.services.llm_service.LLMService.generate_response",
+        side_effect=LLMServiceException("Groq disabled for deterministic Day 8.5 tests"),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -235,10 +249,6 @@ class TestPhase7PlanningCouncil:
         assert appr_res.json()["status"] == "APPROVED"
 
 
-from unittest.mock import patch
-from app.schemas.execution_schema import ChangeType, CodeChange
-
-
 class TestPhase8And9ExecutionAndRollbackOnFilesystem:
     """Verifies Phase 8 & 9: Safe isolated execution, file modification, and filesystem restoration."""
 
@@ -351,11 +361,25 @@ class TestPhase10DockerSandboxValidation:
         )
         repo_id = upload_res.json()["repository_id"]
 
-        # Create & approve plan
-        plan_res = client.post(
-            f"/api/planning/{repo_id}/plan",
-            json={"request": "Verify test suite execution in sandbox"},
+        # Create & approve deterministic fixed 1-task plan (no live Groq calls)
+        fixed_task = PlannedTask(
+            task_id="TASK-01",
+            title="Update sanity test assertion",
+            description="Modify tests/test_main.py assertion cleanly.",
+            assigned_agent="Developer Agent",
+            priority="HIGH",
+            target_files=["tests/test_main.py"],
+            dependencies=[],
+            estimated_complexity="LOW",
+            expected_outcome="Updated sanity assertion.",
+            validation_criteria=["pytest runs cleanly"],
         )
+        with patch("app.agents.planning_agent.PlanningAgent.generate_plan", return_value=[fixed_task]):
+            plan_res = client.post(
+                f"/api/planning/{repo_id}/plan",
+                json={"request": "Verify test suite execution in sandbox"},
+            )
+        assert plan_res.status_code == 201
         plan_id = plan_res.json()["plan_id"]
         client.post(f"/api/planning/{repo_id}/plan/{plan_id}/approve")
 
@@ -382,12 +406,19 @@ class TestPhase10DockerSandboxValidation:
         exec_id = exec_res.json()["execution_id"]
         assert exec_res.json()["status"] == "COMPLETED"
 
-        # Run validation
-        val_res = client.post(f"/api/validation/{repo_id}/{exec_id}/run")
+        # Simulate Docker daemon unreachable through the actual SandboxManager path
+        fake_docker = MagicMock()
+        fake_docker.from_env.side_effect = ConnectionError("Simulated Docker daemon offline")
+
+        with patch.dict("sys.modules", {"docker": fake_docker, "docker.errors": fake_docker.errors}):
+            val_res = client.post(f"/api/validation/{repo_id}/{exec_id}/run")
+
         assert val_res.status_code == 202
         val_data = val_res.json()
         assert val_data["execution_id"] == exec_id
-        assert val_data["quality_gate_decision"] in ("BLOCKED", "PASSED", "FAILED", "INCOMPLETE")
+        assert val_data["quality_gate_decision"] == "BLOCKED"
+        assert "Docker daemon is unreachable" in (val_data.get("blocked_reason") or "")
+        fake_docker.from_env.return_value.containers.run.assert_not_called()
 
         val_id = val_data["validation_id"]
 
@@ -395,8 +426,10 @@ class TestPhase10DockerSandboxValidation:
         val_status = client.get(f"/api/validation/{repo_id}/{val_id}")
         assert val_status.status_code == 200
         assert val_status.json()["validation_id"] == val_id
+        assert val_status.json()["quality_gate_decision"] == "BLOCKED"
 
         # Retrieve full validation report
         val_report = client.get(f"/api/validation/{repo_id}/{exec_id}/report")
         assert val_report.status_code == 200
         assert val_report.json()["validation_id"] == val_id
+        assert val_report.json()["quality_gate_decision"] == "BLOCKED"

@@ -3,14 +3,12 @@ import { useNavigate } from 'react-router-dom'
 import {
   FolderGit2,
   Plus,
-  Bot,
   CheckCircle2,
   Clock,
   ArrowRight,
   Upload,
   Code2,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
@@ -18,74 +16,42 @@ import { Badge } from '@/components/ui/Badge'
 import { Modal } from '@/components/ui/Modal'
 import { useToast } from '@/components/ui/Toast'
 import { api } from '@/services/apiClient'
-import { useQuery, useMutation } from '@tanstack/react-query'
-
-interface DemonstrationProject {
-  id: string
-  name: string
-  description: string
-  languages: string[]
-  frameworks: string[]
-  updatedAt: string
-  status: 'active' | 'completed' | 'indexed'
-}
-
-// Initial demonstration projects (isolated demo fixtures)
-const DEMO_PROJECTS: DemonstrationProject[] = [
-  {
-    id: 'demo-auth-service',
-    name: 'micro-auth-service',
-    description: 'FastAPI authentication & token lifecycle service with JWT and Redis blacklist.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: '12 mins ago',
-    status: 'active',
-  },
-  {
-    id: 'demo-ecommerce-api',
-    name: 'ecommerce-cart-engine',
-    description: 'High-throughput inventory and shopping cart state machine with AST indexing.',
-    languages: ['TypeScript', 'Python'],
-    frameworks: ['Node.js', 'Express', 'Jest'],
-    updatedAt: '2 hours ago',
-    status: 'indexed',
-  },
-  {
-    id: 'demo-analytics-worker',
-    name: 'event-stream-analyzer',
-    description: 'Batch event processor with circular dependency analysis & quality gate checks.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: 'Yesterday',
-    status: 'completed',
-  },
-]
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  ingestAndIndexRepository,
+  mergeUploadedAndDemoProjects,
+} from '@/features/projects/projectFixtures'
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { addToast } = useToast()
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
 
-  // Fetch backend health for live verification indicator
-  const { data: health } = useQuery({
-    queryKey: ['system-health'],
-    queryFn: api.getHealth,
+  // Fetch uploaded repositories persisted in backend workspace
+  const { data: uploadedRepos } = useQuery({
+    queryKey: ['repositories'],
+    queryFn: api.listRepositories,
   })
 
-  // Upload mutation targeting real backend endpoint: POST /api/repository/upload
+  const projects = mergeUploadedAndDemoProjects(uploadedRepos)
+
+  // Upload mutation: ingest repository ZIP then generate AST code index
   const uploadMutation = useMutation({
-    mutationFn: (file: File) => api.uploadRepository(file),
-    onSuccess: (data) => {
+    mutationFn: (file: File) => ingestAndIndexRepository(file),
+    onSuccess: ({ repository, indexedOk, indexError }) => {
+      queryClient.invalidateQueries({ queryKey: ['repositories'] })
       addToast({
-        title: 'Repository Ingested & Analyzed',
-        message: `Indexed ${data.file_count} files for ${data.repository_name || data.name || 'repository'}.`,
-        type: 'success',
+        title: indexedOk ? 'Repository Ingested & AST Indexed' : 'Repository Uploaded',
+        message: indexedOk
+          ? `Analyzed and indexed ${repository.file_count} files for ${repository.repository_name || repository.name || 'repository'}.`
+          : `Analyzed ${repository.file_count} files (${indexError}).`,
+        type: indexedOk ? 'success' : 'warning',
       })
       setIsUploadModalOpen(false)
       setSelectedFile(null)
-      // Navigate straight to the project workspace
-      navigate(`/projects/${data.repository_id}/workspace`)
+      navigate(`/projects/${repository.repository_id}/workspace`)
     },
     onError: (err: any) => {
       addToast({
@@ -95,37 +61,6 @@ export const DashboardPage: React.FC = () => {
       })
     },
   })
-
-  const stats = [
-    {
-      title: 'Total Projects',
-      value: '3',
-      subtext: '+1 this week',
-      icon: <FolderGit2 className="w-5 h-5 text-accent" />,
-      badge: 'Portfolio',
-    },
-    {
-      title: 'Active Agents',
-      value: '5',
-      subtext: 'Supervisor, Analyst, Planner, Executor, Gate',
-      icon: <Bot className="w-5 h-5 text-palette-sage" />,
-      badge: 'Operational',
-    },
-    {
-      title: 'Verified Tests',
-      value: '150',
-      subtext: 'Across all Day 1–6 suites',
-      icon: <ShieldCheck className="w-5 h-5 text-status-success" />,
-      badge: '100% Passing',
-    },
-    {
-      title: 'AI Groq Model',
-      value: health?.groq_model || 'gpt-oss-120b',
-      subtext: health?.groq_configured ? 'API Connected' : 'Mock/Standby Mode',
-      icon: <Sparkles className="w-5 h-5 text-status-warning" />,
-      badge: health?.groq_configured ? 'Online' : 'Standby',
-    },
-  ]
 
   const recentActivities = [
     {
@@ -192,30 +127,7 @@ export const DashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 2. Statistics Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {stats.map((stat, idx) => (
-          <Card key={idx} className="relative overflow-hidden">
-            <div className="flex items-start justify-between">
-              <span className="text-xs font-medium text-text-secondary">{stat.title}</span>
-              <div className="p-2 rounded-input bg-bg-secondary">{stat.icon}</div>
-            </div>
-            <div className="mt-2.5">
-              <span className="text-2xl font-bold font-heading text-text-primary tracking-tight">
-                {stat.value}
-              </span>
-              <div className="flex items-center justify-between mt-1.5">
-                <p className="text-xs text-text-muted truncate">{stat.subtext}</p>
-                <Badge variant="default" size="sm">
-                  {stat.badge}
-                </Badge>
-              </div>
-            </div>
-          </Card>
-        ))}
-      </div>
-
-      {/* 3. Main Content: Projects & Activity */}
+      {/* 2. Main Content: Projects & Activity */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Left 2 Cols: Recent Projects */}
         <div className="lg:col-span-2 space-y-4">
@@ -235,7 +147,7 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="space-y-3">
-            {DEMO_PROJECTS.map((proj) => (
+            {projects.slice(0, 6).map((proj) => (
               <Card
                 key={proj.id}
                 interactive
@@ -260,6 +172,11 @@ export const DashboardPage: React.FC = () => {
                       >
                         {proj.status}
                       </Badge>
+                      {proj.isDemo && (
+                        <Badge variant="outline" size="sm">
+                          Demo
+                        </Badge>
+                      )}
                     </div>
                     <p className="text-xs text-text-secondary line-clamp-1">
                       {proj.description}

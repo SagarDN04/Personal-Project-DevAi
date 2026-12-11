@@ -139,6 +139,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
             onChange={(e) => setTaskPrompt(e.target.value)}
             placeholder="e.g., Add JWT authentication and token verification to API with unit test coverage..."
             rows={3}
+            disabled={generatePlanMutation.isPending}
             required
             hint="Provide technical requirements, target behaviors, or bug descriptions."
           />
@@ -148,6 +149,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
             value={constraintsText}
             onChange={(e) => setConstraintsText(e.target.value)}
             placeholder="e.g. Preserve existing endpoints, Use pytest, Non-blocking async"
+            disabled={generatePlanMutation.isPending}
             hint="Specific engineering constraints or libraries the agent council must adhere to."
           />
 
@@ -157,7 +159,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
               variant="primary"
               size="md"
               isLoading={generatePlanMutation.isPending}
-              disabled={!taskPrompt.trim()}
+              disabled={generatePlanMutation.isPending || !taskPrompt.trim()}
               leftIcon={<Sparkles className="w-4 h-4" />}
             >
               Generate Execution Plan
@@ -259,9 +261,16 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                     </div>
 
                     <div className="pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-center space-x-1.5 text-text-secondary font-mono">
-                        <FileCode className="w-3.5 h-3.5 text-accent shrink-0" />
-                        <span>Targets: {targetFiles.join(', ') || 'Global'}</span>
+                      <div className="flex flex-wrap items-center gap-2 text-text-secondary font-mono">
+                        <div className="flex items-center space-x-1.5">
+                          <FileCode className="w-3.5 h-3.5 text-accent shrink-0" />
+                          <span>Targets: {targetFiles.join(', ') || 'Global'}</span>
+                        </div>
+                        {task.dependencies && task.dependencies.length > 0 && (
+                          <Badge variant="default" size="sm">
+                            Depends on: {task.dependencies.join(', ')}
+                          </Badge>
+                        )}
                       </div>
                       <Badge variant="info" size="sm">
                         Agent: {task.assigned_agent}
@@ -342,6 +351,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   variant="primary"
                   size="md"
                   isLoading={approvePlanMutation.isPending}
+                  disabled={approvePlanMutation.isPending}
                   onClick={() => approvePlanMutation.mutate(activePlan.plan_id)}
                   leftIcon={<CheckCircle2 className="w-4 h-4" />}
                 >

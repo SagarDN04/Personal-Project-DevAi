@@ -7,8 +7,10 @@ isolated workspaces, and inspecting analyzed project structures.
 import json
 import logging
 from pathlib import Path
+from typing import List
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
+from app.agents.path_safety import is_symlink_or_reparse_point
 from app.core.config import Settings, get_settings
 from app.schemas.repository_schema import RepositoryAnalysisResponse, RepositoryInfoResponse
 from app.services.repository_service import (
@@ -20,6 +22,39 @@ from app.services.repository_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/repository", tags=["Repository Analysis"])
+
+
+@router.get(
+    "",
+    response_model=List[RepositoryAnalysisResponse],
+    status_code=status.HTTP_200_OK,
+    summary="List analyzed repository workspaces",
+    description="Returns stored analysis metadata for uploaded repository workspaces without exposing host paths.",
+)
+async def list_repositories(
+    settings: Settings = Depends(get_settings),
+) -> List[RepositoryAnalysisResponse]:
+    """List analyzed repositories persisted in WORKSPACE_DIR."""
+    ws_root = Path(settings.WORKSPACE_DIR)
+    if not ws_root.is_dir():
+        return []
+
+    entries: list[tuple[float, RepositoryAnalysisResponse]] = []
+    for entry in ws_root.iterdir():
+        if is_symlink_or_reparse_point(entry) or not entry.is_dir():
+            continue
+        meta_path = entry / "devpilot_analysis.json"
+        if is_symlink_or_reparse_point(meta_path) or not meta_path.is_file():
+            continue
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries.append((meta_path.stat().st_mtime, RepositoryAnalysisResponse(**data)))
+        except Exception as exc:
+            logger.debug("Skipping unreadable repository metadata in '%s': %s", entry.name, exc)
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [repo for _, repo in entries]
 
 
 @router.post(

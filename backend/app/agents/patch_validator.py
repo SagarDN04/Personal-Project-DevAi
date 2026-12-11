@@ -16,10 +16,18 @@ Security guarantees:
 """
 
 import logging
+import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
+
+from app.agents.path_safety import (
+    assert_not_hardlinked,
+    normalize_relative_target,
+    resolve_safe_workspace_target,
+)
 
 from app.schemas.execution_schema import (
     ChangeType,
@@ -76,6 +84,8 @@ PROTECTED_DIRS: Set[str] = {
     "executions",
     "plans",
 }
+_PROTECTED_DIRS_LOWER: Set[str] = {d.lower() for d in PROTECTED_DIRS}
+_PROTECTED_NAMES_LOWER: Set[str] = {n.lower() for n in PROTECTED_NAMES}
 
 # Maximum unified diff size (bytes)
 MAX_DIFF_SIZE_BYTES = 256 * 1024  # 256 KB
@@ -84,6 +94,31 @@ MAX_CREATE_SIZE_BYTES = 512 * 1024  # 512 KB
 
 # Pattern to detect obvious path traversal sequences before resolution
 _TRAVERSAL_RE = re.compile(r"\.\.[/\\]|[/\\]\.\.")
+
+
+def check_protected_relative_path(clean_parts: Tuple[str, ...]) -> Optional[str]:
+    """Return an error reason if any normalized path part or leaf targets a protected resource."""
+    for part in clean_parts:
+        if part.rstrip(". ").lower() in _PROTECTED_DIRS_LOWER:
+            return f"Target path passes through protected directory '{part}'."
+
+    if not clean_parts:
+        return None
+
+    leaf_name = clean_parts[-1].rstrip(". ")
+    leaf_lower = leaf_name.lower()
+    if leaf_lower in _PROTECTED_NAMES_LOWER:
+        return f"Modification of protected file '{leaf_name}' is not permitted."
+    if leaf_lower.startswith(".env"):
+        return f"Modification of environment file '{leaf_name}' is not permitted."
+
+    suffix = Path(leaf_name).suffix.lower()
+    if suffix in PROTECTED_EXTENSIONS:
+        return (
+            f"Modification of files with extension '{suffix}' "
+            f"(credential/certificate file) is not permitted."
+        )
+    return None
 
 
 class PatchValidator:
@@ -129,77 +164,54 @@ class PatchValidator:
                 f"task_id '{change.task_id}' is not part of the approved plan.",
             )
 
-        # 2. target_file must be non-empty
-        if not change.target_file or not change.target_file.strip():
-            return self._reject(change, now_iso, "target_file is empty.")
-
-        target_raw = change.target_file.strip()
-
-        # 3. Reject absolute paths outright
-        if Path(target_raw).is_absolute():
-            return self._reject(
-                change,
-                now_iso,
-                f"Absolute path rejected: '{target_raw}'. "
-                "target_file must be a relative path within the workspace.",
-            )
-
-        # 4. Early traversal sequence detection (before resolution)
-        if _TRAVERSAL_RE.search(target_raw):
-            return self._reject(
-                change,
-                now_iso,
-                f"Path traversal sequence detected in target_file: '{target_raw}'.",
-            )
-
-        # 5. Resolve to absolute and check workspace containment
+        # 2. target_file non-empty & cross-platform lexical normalization (blocks '/', '\', UNC, drives, '..', '.')
         try:
-            # Build the full candidate path without following symlinks yet
-            candidate_unresolved = (self._workspace_root / target_raw)
-            # Resolve all symlinks and normalise
-            resolved = candidate_unresolved.resolve()
-        except Exception as exc:
-            return self._reject(
-                change, now_iso, f"Path resolution failed: {exc}"
+            clean_rel, clean_parts = normalize_relative_target(
+                change.target_file, error_cls=PermissionError
             )
-
-        ws_str = str(self._workspace_root)
-        resolved_str = str(resolved)
-
-        if not (resolved_str == ws_str or resolved_str.startswith(ws_str + "\\")):
-            return self._reject(
-                change,
-                now_iso,
-                f"Path escape detected: resolved path is outside workspace root. "
-                f"Workspace: '{ws_str}'. Attempted: '{resolved_str}'.",
-            )
-
-        # 6. Symlink escape check — if any ancestor is a symlink pointing outside
-        try:
-            self._check_symlink_escape(candidate_unresolved)
         except PermissionError as exc:
             return self._reject(change, now_iso, str(exc))
 
-        # 7. Protected filename / extension check
+        # 3 & 4. Protected directory, filename, and extension check (case-insensitive)
+        protection_error = check_protected_relative_path(clean_parts)
+        if protection_error:
+            return self._reject(change, now_iso, protection_error)
+
+        # 5. Canonical workspace containment + fail-closed symlink/junction/hardlink check
+        try:
+            resolved = resolve_safe_workspace_target(
+                self._workspace_root,
+                clean_rel,
+                check_existing_hardlink=True,
+                error_cls=PermissionError,
+            )
+        except PermissionError as exc:
+            return self._reject(change, now_iso, str(exc))
+        except Exception as exc:
+            return self._reject(change, now_iso, f"Path resolution failed: {exc}")
+
+        # 6. Re-verify protected filename / extension / dir on resolved canonical path
         protection_error = self._check_protected(resolved)
         if protection_error:
             return self._reject(change, now_iso, protection_error)
 
-        # 8. Protected directory check (any path component matches)
         for part in resolved.relative_to(self._workspace_root).parts:
-            if part in PROTECTED_DIRS:
+            if part.rstrip(". ").lower() in _PROTECTED_DIRS_LOWER:
                 return self._reject(
                     change,
                     now_iso,
                     f"Target path passes through protected directory '{part}'.",
                 )
 
-        # 9. Change-type specific checks
-        type_error = self._check_change_type_rules(change, resolved, warnings)
+        # 7. Change-type specific checks
+        try:
+            type_error = self._check_change_type_rules(change, resolved, warnings)
+        except PermissionError as exc:
+            return self._reject(change, now_iso, str(exc))
         if type_error:
             return self._reject(change, now_iso, type_error)
 
-        # 10. Size limits
+        # 8. Size limits
         size_error = self._check_size_limits(change)
         if size_error:
             return self._reject(change, now_iso, size_error)
@@ -228,33 +240,27 @@ class PatchValidator:
     # ------------------------------------------------------------------
 
     def _check_symlink_escape(self, path: Path) -> None:
-        """Walk path components checking for symlinks escaping workspace."""
-        current = self._workspace_root
+        """Verify no path component from workspace_root to *path* is a symlink or reparse point."""
         try:
-            rel_parts = path.relative_to(self._workspace_root).parts
-        except ValueError:
+            rel_path = path.relative_to(self._workspace_root)
+        except ValueError as exc:
             raise PermissionError(
                 f"Path '{path}' is not under workspace root '{self._workspace_root}'."
-            )
+            ) from exc
 
-        for part in rel_parts:
-            current = current / part
-            if current.is_symlink():
-                link_target = current.resolve()
-                ws_str = str(self._workspace_root)
-                link_str = str(link_target)
-                if not (link_str == ws_str or link_str.startswith(ws_str + "\\")):
-                    raise PermissionError(
-                        f"Symlink escape blocked: '{current}' → '{link_target}' "
-                        f"resolves outside workspace."
-                    )
+        resolve_safe_workspace_target(
+            self._workspace_root,
+            rel_path.as_posix(),
+            check_existing_hardlink=False,
+            error_cls=PermissionError,
+        )
 
     def _check_protected(self, resolved: Path) -> Optional[str]:
         """Return an error string if the resolved path hits a protected name or extension."""
-        name = resolved.name
-        suffix = resolved.suffix.lower()
+        name = resolved.name.rstrip(". ")
+        suffix = Path(name).suffix.lower()
 
-        if name.lower() in {n.lower() for n in PROTECTED_NAMES}:
+        if name.lower() in _PROTECTED_NAMES_LOWER:
             return f"Modification of protected file '{name}' is not permitted."
 
         # Also block any .env.* variant
@@ -274,10 +280,15 @@ class PatchValidator:
     ) -> Optional[str]:
         """Return error string if change-type specific rules are violated."""
         if change.change_type == ChangeType.MODIFY:
-            if not resolved.exists():
+            if not os.path.lexists(resolved):
                 return (
                     f"MODIFY target '{change.target_file}' does not exist in workspace. "
                     "Cannot patch a nonexistent file."
+                )
+            st = assert_not_hardlinked(resolved, change.target_file, error_cls=PermissionError)
+            if not stat.S_ISREG(st.st_mode):
+                return (
+                    f"MODIFY target '{change.target_file}' is not a regular file."
                 )
             if not change.unified_diff.strip():
                 return "MODIFY change has an empty unified_diff — nothing to apply."
@@ -290,16 +301,18 @@ class PatchValidator:
                 return header_mismatch
 
         elif change.change_type == ChangeType.DELETE:
-            if not resolved.exists():
+            if not os.path.lexists(resolved):
                 return (
                     f"DELETE target '{change.target_file}' does not exist in workspace."
                 )
+            assert_not_hardlinked(resolved, change.target_file, error_cls=PermissionError)
 
         elif change.change_type == ChangeType.CREATE:
-            if resolved.exists():
-                warnings.append(
-                    f"CREATE target '{change.target_file}' already exists; "
-                    "execution will overwrite it."
+            if os.path.lexists(resolved):
+                assert_not_hardlinked(resolved, change.target_file, error_cls=PermissionError)
+                return (
+                    f"CREATE target '{change.target_file}' already exists in workspace. "
+                    "CREATE must not overwrite existing files; use MODIFY instead."
                 )
             if change.new_content is None:
                 return "CREATE change must provide new_content."

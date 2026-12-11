@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import {
   ArrowLeft,
@@ -24,11 +24,18 @@ import { CodeEditor } from './CodeEditor'
 import { PlanningTab } from './PlanningTab'
 import { ExecutionTab } from './ExecutionTab'
 import { AIAssistant } from './AIAssistant'
-import { ExecutionPlanResponse } from '@/types/api'
+import {
+  ExecutionPlanResponse,
+  ExecutionResponse,
+  RollbackResponse,
+  ValidationReportResponse,
+  ValidationResponse,
+} from '@/types/api'
 
 export const WorkspacePage: React.FC = () => {
   const { projectId = 'demo-auth-service' } = useParams()
   const navigate = useNavigate()
+  const isDemo = projectId.startsWith('demo-')
 
   // Panel toggles
   const [leftOpen, setLeftOpen] = useState(true)
@@ -40,24 +47,52 @@ export const WorkspacePage: React.FC = () => {
   // Center Tab State: 'editor' | 'planning' | 'execution'
   const [activeCenterTab, setActiveCenterTab] = useState('editor')
 
-  // Active Plan State (shared between PlanningTab and ExecutionTab)
+  // Lifted Workflow States (preserved across tab switches; reset cleanly on projectId change)
   const [activePlan, setActivePlan] = useState<ExecutionPlanResponse | null>(null)
+  const [currentExecution, setCurrentExecution] = useState<ExecutionResponse | null>(null)
+  const [currentValidation, setCurrentValidation] = useState<
+    ValidationResponse | ValidationReportResponse | null
+  >(null)
+  const [rollbackInfo, setRollbackInfo] = useState<RollbackResponse | null>(null)
 
-  // Open & Selected Files
-  const [selectedFile, setSelectedFile] = useState<WorkspaceFile | null>(
-    DEMO_WORKSPACE_FILES[0].children?.[0] || null
+  const initialDemoFile = isDemo ? DEMO_WORKSPACE_FILES[0].children?.[0] || null : null
+
+  // Open & Selected Files (never pre-load demo fixtures for real uploaded workspaces)
+  const [selectedFile, setSelectedFile] = useState<WorkspaceFile | null>(initialDemoFile)
+  const [openFiles, setOpenFiles] = useState<WorkspaceFile[]>(
+    initialDemoFile ? [initialDemoFile] : []
   )
-  const [openFiles, setOpenFiles] = useState<WorkspaceFile[]>([
-    DEMO_WORKSPACE_FILES[0].children?.[0] || DEMO_WORKSPACE_FILES[0],
-  ])
+
+  useEffect(() => {
+    const nextDemoFile = isDemo ? DEMO_WORKSPACE_FILES[0].children?.[0] || null : null
+    setActivePlan(null)
+    setCurrentExecution(null)
+    setCurrentValidation(null)
+    setRollbackInfo(null)
+    setActiveCenterTab('editor')
+    setSelectedFile(nextDemoFile)
+    setOpenFiles(nextDemoFile ? [nextDemoFile] : [])
+  }, [projectId, isDemo])
+
+  const handleSetActivePlan = (nextPlan: ExecutionPlanResponse | null) => {
+    if (nextPlan?.plan_id !== activePlan?.plan_id) {
+      setCurrentExecution(null)
+      setCurrentValidation(null)
+      setRollbackInfo(null)
+    }
+    setActivePlan(nextPlan)
+  }
 
   // Query repository metadata for header context
-  const isDemo = projectId.startsWith('demo-')
-  const { data: repoData } = useQuery({
+  const {
+    data: repoData,
+    isError: isRepoError,
+    error: repoError,
+  } = useQuery({
     queryKey: ['repository', projectId],
     queryFn: () => api.getRepository(projectId),
     enabled: !isDemo,
-    retry: 1,
+    retry: false,
   })
 
   const repoName = repoData?.repository_name || (isDemo ? projectId : 'Repository Workspace')
@@ -238,6 +273,7 @@ export const WorkspacePage: React.FC = () => {
                     <span className="truncate max-w-[140px]">{file.name}</span>
                     <button
                       type="button"
+                      aria-label={`Close ${file.name}`}
                       onClick={(e) => handleCloseFile(file.path, e)}
                       className="p-0.5 rounded-full hover:bg-bg-secondary text-text-muted hover:text-text-primary transition-colors ml-1"
                     >
@@ -251,25 +287,53 @@ export const WorkspacePage: React.FC = () => {
 
           {/* Tab Content Display */}
           <div className="flex-1 overflow-y-auto p-3 sm:p-4 min-h-0">
-            {activeCenterTab === 'editor' && (
-              <CodeEditor file={selectedFile} />
-            )}
+            {!isDemo && isRepoError ? (
+              <div className="max-w-lg mx-auto mt-10 p-6 rounded-card bg-surface border border-status-error/40 text-center space-y-3">
+                <h3 className="text-base font-bold text-status-error">
+                  Repository Workspace Unavailable
+                </h3>
+                <p className="text-xs text-text-secondary leading-relaxed">
+                  {(repoError as any)?.response?.data?.detail ||
+                    `Could not load repository "${projectId}". It may have been removed or the workspace ID is invalid.`}
+                </p>
+                <div className="pt-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => navigate('/projects')}
+                    leftIcon={<ArrowLeft className="w-3.5 h-3.5" />}
+                  >
+                    Return to Projects
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {activeCenterTab === 'editor' && <CodeEditor file={selectedFile} />}
 
-            {activeCenterTab === 'planning' && (
-              <PlanningTab
-                projectId={projectId}
-                activePlan={activePlan}
-                setActivePlan={setActivePlan}
-                onNavigateToExecution={() => setActiveCenterTab('execution')}
-              />
-            )}
+                {activeCenterTab === 'planning' && (
+                  <PlanningTab
+                    projectId={projectId}
+                    activePlan={activePlan}
+                    setActivePlan={handleSetActivePlan}
+                    onNavigateToExecution={() => setActiveCenterTab('execution')}
+                  />
+                )}
 
-            {activeCenterTab === 'execution' && (
-              <ExecutionTab
-                projectId={projectId}
-                activePlan={activePlan}
-                onNavigateToPlanning={() => setActiveCenterTab('planning')}
-              />
+                {activeCenterTab === 'execution' && (
+                  <ExecutionTab
+                    projectId={projectId}
+                    activePlan={activePlan}
+                    onNavigateToPlanning={() => setActiveCenterTab('planning')}
+                    currentExecution={currentExecution}
+                    setCurrentExecution={setCurrentExecution}
+                    currentValidation={currentValidation}
+                    setCurrentValidation={setCurrentValidation}
+                    rollbackInfo={rollbackInfo}
+                    setRollbackInfo={setRollbackInfo}
+                  />
+                )}
+              </>
             )}
           </div>
         </div>

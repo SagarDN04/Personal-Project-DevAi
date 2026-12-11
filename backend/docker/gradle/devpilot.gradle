@@ -1,0 +1,10 @@
+gradle.startParameter.offline = true
+gradle.startParameter.maxWorkerCount = 1
+allprojects {
+    def safeName = project.name.replaceAll(/[^a-zA-Z0-9._-]/, "_")
+    layout.buildDirectory.set(file("/tmp/gradle-build/" + safeName))
+    tasks.withType(Test).configureEach {
+        maxParallelForks = 1
+        jvmArgs "-XX:ActiveProcessorCount=1", "-XX:CICompilerCount=2", "-XX:+UseSerialGC", "-Xmx128m"
+    }
+}

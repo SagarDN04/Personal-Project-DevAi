@@ -87,18 +87,23 @@ class PlanningAgent:
             '    "validation_criteria": ["Criteria 1", "Criteria 2"]\n'
             "  }\n"
             "]\n"
+            "Agent assignment rules:\n"
+            "- Use 'Developer Agent' for tasks that create or modify source files or write/author test files.\n"
+            "- Use 'Testing Agent' for the final task that executes the test suite and validates quality.\n"
             "Do not include markdown or explanations outside the JSON array."
         )
 
+        indexed_sample = ", ".join(repo_context.indexed_files[:12]) if repo_context.indexed_files else "none"
         user_prompt = (
             f"User Request: {user_request}\n"
             f"Constraints: {', '.join(constraints) if constraints else 'None specified'}\n"
             f"Repository Name: {repo_context.repository_name}\n"
             f"Languages: {', '.join(repo_context.languages)}\n"
             f"Frameworks: {', '.join(repo_context.frameworks)}\n"
+            f"Indexed Files: {indexed_sample}\n"
             f"Relevant Files: {', '.join(analysis_result.relevant_files)}\n"
             f"Relevant Symbols: {', '.join(analysis_result.relevant_symbols[:6])}\n"
-            "Decompose this into 4 to 6 discrete engineering tasks with explicit task dependencies."
+            "Decompose this into 4 to 6 discrete engineering tasks with explicit unique task_ids and valid acyclic dependencies."
         )
 
         response_text = self.llm_service.generate_response(
@@ -225,16 +230,30 @@ class PlanningAgent:
                 PlannedTask(
                     task_id="TASK-06",
                     title="Author automated test suite for authentication",
-                    description="Write unit and integration tests covering login, token verification, and 401 edge cases.",
-                    assigned_agent="Testing Agent",
+                    description="Write unit and integration tests in tests/test_auth.py covering login, token verification, and 401 edge cases.",
+                    assigned_agent="Developer Agent",
                     priority="HIGH",
                     target_files=["tests/test_auth.py"],
                     dependencies=["TASK-05"],
                     estimated_complexity="MEDIUM",
-                    expected_outcome="Comprehensive automated test coverage for authentication workflows.",
+                    expected_outcome="Automated test file tests/test_auth.py created or updated.",
+                    validation_criteria=[
+                        "Tests cover expired, malformed, and missing token headers",
+                    ],
+                ),
+                PlannedTask(
+                    task_id="TASK-07",
+                    title="Execute automated test suite for authentication",
+                    description="Run automated tests inside the isolated sandbox and evaluate the deterministic quality gate.",
+                    assigned_agent="Testing Agent",
+                    priority="HIGH",
+                    target_files=["tests/test_auth.py"],
+                    dependencies=["TASK-06"],
+                    estimated_complexity="LOW",
+                    expected_outcome="Test suite executes cleanly and passes quality gate.",
                     validation_criteria=[
                         "100% pass rate on auth test suite",
-                        "Test coverage for expired, malformed, and missing token headers",
+                        "QualityGate evaluates to PASSED",
                     ],
                 ),
             ]
@@ -268,23 +287,35 @@ class PlanningAgent:
             PlannedTask(
                 task_id="TASK-03",
                 title="Author automated test suite and regression checks",
-                description="Write unit and integration tests validating new behavior.",
-                assigned_agent="Testing Agent",
+                description="Write unit and integration tests validating the implemented behavior.",
+                assigned_agent="Developer Agent",
                 priority="HIGH",
                 target_files=["tests/test_feature.py"],
                 dependencies=["TASK-02"],
                 estimated_complexity="MEDIUM",
-                expected_outcome="Test suite verifying functionality without regressions.",
-                validation_criteria=["All tests execute and pass successfully"],
+                expected_outcome="Automated test suite written covering the new behavior.",
+                validation_criteria=["Test file covers happy path and regression edge cases"],
             ),
             PlannedTask(
                 task_id="TASK-04",
+                title="Execute automated test suite and verify quality gate",
+                description="Run automated tests in the isolated sandbox and verify all tests pass.",
+                assigned_agent="Testing Agent",
+                priority="HIGH",
+                target_files=["tests/test_feature.py"],
+                dependencies=["TASK-03"],
+                estimated_complexity="LOW",
+                expected_outcome="All automated tests execute and pass the quality gate.",
+                validation_criteria=["All tests execute and pass successfully"],
+            ),
+            PlannedTask(
+                task_id="TASK-05",
                 title="Conduct architectural code review",
                 description="Review modifications against security, styling, and maintainability standards.",
                 assigned_agent="Code Review Agent",
                 priority="MEDIUM",
                 target_files=analysis_result.relevant_files[:2],
-                dependencies=["TASK-03"],
+                dependencies=["TASK-04"],
                 estimated_complexity="LOW",
                 expected_outcome="Verified code quality report.",
                 validation_criteria=["No linting or security warnings detected"],

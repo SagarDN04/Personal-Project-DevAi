@@ -729,13 +729,45 @@ TestRunnerAgent
 
 ### Supported Test Frameworks
 
-| Framework | Detection Signal | Pinned Immutable Docker Image | Command |
-|-----------|-----------------|-------------------------------|---------|
-| **pytest** | `pytest.ini`, `conftest.py`, `pyproject.toml [tool.pytest.ini_options]`, `setup.cfg [tool:pytest]` | `python:3.11.9-slim` | `pytest --tb=short -v --no-header` |
-| **unittest** | `test*.py` files (fallback) | `python:3.11.9-slim` | `python -m unittest discover -v` |
-| **npm test** | `package.json` with `"test"` script | `node:20.15.0-slim` | `npm test -- --ci` |
-| **Maven** | `pom.xml` | `maven:3.9.8-eclipse-temurin-21-alpine` | `mvn test -B` |
-| **Gradle** | `build.gradle` or `build.gradle.kts` | `gradle:8.8-jdk21-alpine` | `gradle test --console=plain` |
+| Framework | Detection Signal | Pinned Docker Image (Tag) | Command |
+|-----------|-----------------|---------------------------|---------|
+| **pytest** | `pytest.ini`, `conftest.py`, `pyproject.toml [tool.pytest.ini_options]`, `setup.cfg [tool:pytest]` | `devpilot/python-test-runner:3.11.9` | `pytest --tb=short -v --no-header` |
+| **unittest** | `test*.py` files (fallback) | `devpilot/python-test-runner:3.11.9` | `python -m unittest discover -v` |
+| **npm test** | `package.json` with `"test"` script | `node:20.15.0-slim@sha256:b5e567dc37677a1485cec21e2f0c0df517c7afe40c1ebc28248c41520c77b3d0` | `npm test` |
+| **Maven** | `pom.xml` | `devpilot/maven-test-runner:3.9.8` | `mvn test -B` |
+| **Gradle** | `build.gradle` or `build.gradle.kts` | `devpilot/gradle-test-runner:8.8` | `gradle test --no-daemon --console=plain --project-cache-dir /tmp/.gradle-project` |
+
+#### Building the Dedicated Sandbox Runner Images
+
+Python, Maven, and Gradle validation use dedicated local hardened images built from `backend/docker/` with verified immutable `@sha256` base digests and pre-seeded offline dependencies (`SandboxManager` fails closed if a local `devpilot/*` image is missing rather than pulling from public Docker Hub):
+
+- **Python (`devpilot/python-test-runner:3.11.9`)**: Base `python:3.11.9-slim@sha256:8fb099199b9f2d70342674bd9dbccd3ed03a258f26bbd1d556822c6dfc60c317` with `pytest==9.2.0`.
+- **Maven (`devpilot/maven-test-runner:3.9.8`)**: Base `maven:3.9.8-eclipse-temurin-21-alpine@sha256:1a31b9e369cdd05d6a788858abd54e9cee3cd26863ca987e4d65d8262f43cc1d`, offline local cache `/opt/maven-repo`, and `devpilot-readonly-ext.jar` redirecting `project.build.directory` to `/tmp/maven-target/`.
+- **Gradle (`devpilot/gradle-test-runner:8.8`)**: Base `gradle:8.8-jdk21-alpine@sha256:77c9c2b3386870f175c0350b19607d488f7578d0c5efdc20d37b0f5fd1376691`, read-only dependency cache `GRADLE_RO_DEP_CACHE=/opt/gradle-cache/caches`, init script `/opt/gradle/init.d/devpilot.gradle`, and `/tmp/gradle-build/`.
+
+```powershell
+cd "C:\Sagar\Personal Project\DevPilot-AI"
+docker build -t devpilot/python-test-runner:3.11.9 -f backend/docker/python-test-runner.Dockerfile backend/docker
+docker build -t devpilot/maven-test-runner:3.9.8 -f backend/docker/maven-test-runner.Dockerfile backend/docker
+docker build -t devpilot/gradle-test-runner:8.8 -f backend/docker/gradle-test-runner.Dockerfile backend/docker
+```
+
+#### Image Integrity & Digest Pinning Procedure
+
+`FRAMEWORK_IMAGES` strictly rejects unpinned or `:latest` tags via `SandboxManager._validate_image_reference()` and supports immutable `@sha256:<digest>` pinning. To resolve and pin official multi-arch digests in an environment with Docker Desktop running:
+
+```powershell
+# Resolve the official RepoDigest / manifest list digest for each image
+docker pull python:3.11.9-slim
+docker inspect --format='{{index .RepoDigests 0}}' python:3.11.9-slim
+
+# Or inspect manifest digest directly without pulling full layers
+docker buildx imagetools inspect python:3.11.9-slim
+```
+
+Once resolved, update `FRAMEWORK_IMAGES` in `backend/app/agents/test_command_detector.py` to `<image>:<tag>@sha256:<64-hex-digest>` for cryptographic reproducibility.
+
+> **Verification Distinction:** All container configuration parameters, path rules, command allowlisting, concurrent bounded streaming, and fail-closed timeout/cleanup behavior are verified via mocked unit & adversarial tests (`TestDockerSecurityConfiguration30Properties`, `TestAdversarialSecuritySimulations`, `TestPhase3To6SecurityGapCoverage`). Live kernel/daemon enforcement (`TestLiveDockerIntegration`) requires Docker Desktop with Linux containers to be running and is explicitly separated.
 
 ### Docker Security Configuration & Hardening (Defense-in-Depth)
 

@@ -239,3 +239,31 @@ def test_get_existing_repository_analysis(client: TestClient, mock_llm_service: 
     finally:
         app.dependency_overrides.clear()
 
+
+def test_list_repositories_returns_uploaded_workspaces(client: TestClient, mock_llm_service: MagicMock):
+    """Test GET /api/repository returns uploaded workspace analyses ordered newest-first."""
+    app.dependency_overrides[get_llm_service] = lambda: mock_llm_service
+
+    try:
+        zip_buf = create_mock_zip({
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        })
+        upload_resp = client.post(
+            "/api/repository/upload",
+            files={"file": ("calculator-demo.zip", zip_buf, "application/zip")},
+        )
+        assert upload_resp.status_code == 201
+        repo_id = upload_resp.json()["repository_id"]
+
+        list_resp = client.get("/api/repository")
+        assert list_resp.status_code == 200
+        items = list_resp.json()
+        assert isinstance(items, list)
+        matching = [item for item in items if item["repository_id"] == repo_id]
+        assert len(matching) == 1
+        assert matching[0]["repository_name"] == "calculator-demo"
+    finally:
+        app.dependency_overrides.clear()
+
+

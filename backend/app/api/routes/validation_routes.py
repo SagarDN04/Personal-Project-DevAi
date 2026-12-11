@@ -60,6 +60,8 @@ def _record_to_response(record: ValidationRecord) -> ValidationResponse:
         message=_decision_message(record.quality_gate_decision, record.execution_status),
         llm_explanation=record.llm_explanation,
         blocked_reason=record.blocked_reason,
+        timed_out=record.timed_out,
+        oom_killed=record.oom_killed,
     )
 
 
@@ -156,6 +158,7 @@ async def get_validation_status(
         execution_scope=record.execution_scope,
         exit_code=record.exit_code,
         timed_out=record.timed_out,
+        oom_killed=record.oom_killed,
         duration_seconds=record.duration_seconds,
         created_at=record.created_at,
         completed_at=record.completed_at,
@@ -196,6 +199,7 @@ async def get_validation_report(
         execution_scope=record.execution_scope,
         exit_code=record.exit_code,
         timed_out=record.timed_out,
+        oom_killed=record.oom_killed,
         stdout=record.stdout,
         stderr=record.stderr,
         parsed_result=record.parsed_result,

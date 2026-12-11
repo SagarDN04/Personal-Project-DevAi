@@ -19,9 +19,9 @@ Security invariants:
 - Zero host environment variable forwarding (environment={}).
 - Device isolation: no host device access (devices=[]).
 - Dedicated tmpfs for runtime caches with restricted size and sticky bit:
-    * /tmp: size=64m,exec,mode=1777
-    * /.cache: size=16m,mode=1777
-    * /.pytest_cache: size=16m,mode=1777
+    * /tmp: size=64m,exec,nosuid,nodev,mode=1777
+    * /.cache: size=16m,nosuid,nodev,noexec,mode=1777
+    * /.pytest_cache: size=16m,nosuid,nodev,noexec,mode=1777
 - Bounded stdout and stderr capture: hard 1 MiB limit per stream using chunked streaming.
   Excessive output generation triggers immediate container termination.
 - Strict command allowlisting: exact command matching against authoritative allowlist.
@@ -38,6 +38,7 @@ Security invariants:
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -82,7 +83,12 @@ ALLOWED_EXACT_COMMANDS: Dict[TestFramework, List[List[str]]] = {
     ],
     TestFramework.NPM_TEST: [
         list(ALLOWED_COMMANDS[TestFramework.NPM_TEST]),
-        ["npm", "test"],
+    ],
+    TestFramework.JEST: [
+        list(ALLOWED_COMMANDS[TestFramework.JEST]),
+    ],
+    TestFramework.VITEST: [
+        list(ALLOWED_COMMANDS[TestFramework.VITEST]),
     ],
     TestFramework.MAVEN: [
         list(ALLOWED_COMMANDS[TestFramework.MAVEN]),
@@ -113,6 +119,7 @@ class SandboxResult:
     duration_seconds: float
     timed_out: bool
     docker_image: str = ""
+    oom_killed: bool = False
 
 
 class SandboxManager:
@@ -185,6 +192,46 @@ class SandboxManager:
         )
 
     @staticmethod
+    def _is_timeout_exception(exc: BaseException) -> bool:
+        """Inspect an exception and its cause chain for socket/HTTP read timeouts (including Windows Npipe ConnectionError wrapping ReadTimeoutError)."""
+        visited: Set[int] = set()
+        queue: List[BaseException] = [exc]
+        while queue:
+            cur = queue.pop(0)
+            if id(cur) in visited:
+                continue
+            visited.add(id(cur))
+            if isinstance(
+                cur,
+                (requests.exceptions.Timeout, urllib3.exceptions.ReadTimeoutError, TimeoutError),
+            ):
+                return True
+            msg = str(cur).lower()
+            if "timeout" in msg or "timed out" in msg:
+                return True
+            if cur.__cause__ is not None:
+                queue.append(cur.__cause__)
+            if cur.__context__ is not None:
+                queue.append(cur.__context__)
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    queue.append(arg)
+        return False
+
+    @staticmethod
+    def _is_reparse_or_symlink(path: Path) -> bool:
+        """Check whether *path* is a symbolic link or Windows NTFS junction/reparse point."""
+        try:
+            if path.is_symlink():
+                return True
+            if os.name == "nt":
+                attrs = os.lstat(path).st_file_attributes
+                return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except OSError:
+            return False
+        return False
+
+    @staticmethod
     def _is_subpath(child: Path, parent: Path) -> bool:
         """Check whether *child* is equal to or a subpath of *parent*, accounting for OS case sensitivity."""
         try:
@@ -251,10 +298,14 @@ class SandboxManager:
                 f"Security violation: Docker socket path '{workspace_path}' cannot be mounted into container."
             )
 
-        # 3. Windows named pipes and arbitrary UNC paths
+        # 3. Windows named pipes and arbitrary UNC network paths
         if lower_raw.startswith("//./pipe/") or raw_str.startswith("\\\\.\\pipe\\"):
             raise SandboxUnavailableError(
                 f"Security violation: Windows named pipe '{workspace_path}' cannot be mounted into container."
+            )
+        if raw_str.startswith("\\\\") or lower_raw.startswith("//"):
+            raise SandboxUnavailableError(
+                f"Security violation: UNC network path '{workspace_path}' cannot be mounted into container."
             )
 
         # 4. Existence and directory check
@@ -354,29 +405,58 @@ class SandboxManager:
                 f"Security violation: workspace '{resolved}' is outside permitted execution root."
             )
 
-        # 10. Symlink / junction escape check
-        if workspace_path.is_symlink():
+        # 10. Symlink / Windows NTFS junction escape check on both leaf and intermediate components
+        if self._is_reparse_or_symlink(workspace_path):
             if not any(self._is_subpath(resolved, r) for r in roots_to_check):
                 raise SandboxUnavailableError(
-                    f"Security violation: workspace symlink '{workspace_path}' escapes trusted boundary."
+                    f"Security violation: workspace symlink/junction '{workspace_path}' escapes trusted boundary."
                 )
 
-        # Check intermediate directory symlinks between root and target
+        # Walk un-resolved components inside the matched trusted root to catch intermediate symlinks/junctions
+        raw_abs = Path(os.path.abspath(str(workspace_path)))
         for root in roots_to_check:
+            root_abs = Path(os.path.abspath(str(root)))
+            rel_parts: Optional[tuple] = None
             try:
-                rel = resolved.relative_to(root)
-                check_p = root
-                for part in rel.parts:
+                rel_parts = raw_abs.relative_to(root_abs).parts
+                base_cursor = root_abs
+            except ValueError:
+                if os.name == "nt":
+                    raw_l = str(raw_abs).lower()
+                    root_l = str(root_abs).lower().rstrip("\\")
+                    if raw_l.startswith(root_l + "\\"):
+                        tail = str(raw_abs)[len(root_l) + 1 :]
+                        rel_parts = Path(tail).parts
+                        base_cursor = root_abs
+            if rel_parts is not None:
+                check_p = base_cursor
+                for part in rel_parts:
                     check_p = check_p / part
-                    if check_p.is_symlink():
+                    if self._is_reparse_or_symlink(check_p):
                         if not any(self._is_subpath(check_p.resolve(), r) for r in roots_to_check):
                             raise SandboxUnavailableError(
                                 f"Security violation: path component '{check_p}' escapes trusted boundary via symlink or junction."
                             )
-            except ValueError:
-                pass
 
         return resolved
+
+    @staticmethod
+    def _validate_image_reference(image: Optional[str]) -> str:
+        """Verify that a Docker image reference is non-empty, pinned (not :latest), and safe."""
+        if not image or not isinstance(image, str):
+            raise SandboxUnavailableError("Security violation: empty Docker image reference.")
+        cleaned = image.strip()
+        if not cleaned or not re.fullmatch(r"[a-zA-Z0-9._:/-]+(@sha256:[0-9a-f]{64})?", cleaned):
+            raise SandboxUnavailableError(f"Security violation: invalid Docker image reference '{image}'.")
+        # Reject floating :latest tags or untagged image names (must have explicit version tag or @sha256 digest)
+        has_digest = "@sha256:" in cleaned
+        if not has_digest:
+            last_part = cleaned.rsplit("/", 1)[-1]
+            if ":" not in last_part or last_part.endswith(":latest"):
+                raise SandboxUnavailableError(
+                    f"Security violation: Docker image '{image}' must use an explicit version tag or SHA-256 digest, never ':latest'."
+                )
+        return cleaned
 
     def validate_command(
         self,
@@ -479,6 +559,7 @@ class SandboxManager:
             raise SandboxUnavailableError(
                 f"Security violation: no trusted Docker image configured for framework '{framework}'."
             )
+        image = self._validate_image_reference(image)
 
         # 3. Validate workspace path
         workspace_resolved = self.validate_workspace_path(workspace_path, allowed_root=allowed_workspace_root)
@@ -498,14 +579,32 @@ class SandboxManager:
         # 5. Ensure image is present; pull only trusted image, never fallback to host
         try:
             self._docker.images.get(image)
-        except docker.errors.ImageNotFound:
-            logger.info("SandboxManager: pulling trusted image '%s'...", image)
-            try:
-                self._docker.images.pull(image)
-            except Exception as exc:
+        except Exception as get_exc:
+            docker_errors = getattr(docker, "errors", None)
+            img_not_found = getattr(docker_errors, "ImageNotFound", None)
+            if (
+                isinstance(img_not_found, type)
+                and issubclass(img_not_found, BaseException)
+                and isinstance(get_exc, img_not_found)
+            ):
+                if image.startswith("devpilot/"):
+                    dockerfile_name = image.split("/", 1)[1].split(":", 1)[0] + ".Dockerfile"
+                    raise SandboxUnavailableError(
+                        f"Trusted local Docker image '{image}' is missing locally. "
+                        f"Build it with 'docker build -t {image} -f backend/docker/{dockerfile_name} backend/docker'. "
+                        "Remote pull and host execution will not be attempted."
+                    ) from get_exc
+                logger.info("SandboxManager: pulling trusted image '%s'...", image)
+                try:
+                    self._docker.images.pull(image)
+                except Exception as pull_exc:
+                    raise SandboxUnavailableError(
+                        f"Failed to pull trusted Docker image '{image}': {pull_exc}. Host execution will not be attempted."
+                    ) from pull_exc
+            else:
                 raise SandboxUnavailableError(
-                    f"Failed to pull trusted Docker image '{image}': {exc}. Host execution will not be attempted."
-                ) from exc
+                    f"Failed to verify Docker image '{image}': {get_exc}. Host execution will not be attempted."
+                ) from get_exc
 
         container = None
         start_time = time.monotonic()
@@ -536,6 +635,8 @@ class SandboxManager:
                 "privileged": False,
                 # Resource limits
                 "mem_limit": "512m",
+                "memswap_limit": "512m",  # Equal to mem_limit disables swap allocation
+                "oom_kill_disable": False,
                 "cpu_quota": 50_000,
                 "cpu_period": 100_000,  # 50% CPU quota
                 "pids_limit": 64,       # Prevent fork bombs
@@ -555,11 +656,11 @@ class SandboxManager:
                     }
                 },
                 "working_dir": "/workspace",
-                # Writable tmpfs mounts with sticky-bit permissions for non-root user
+                # Writable tmpfs mounts with sticky-bit and nosuid/nodev hardening
                 "tmpfs": {
-                    "/tmp": "size=64m,exec,mode=1777",
-                    "/.cache": "size=16m,mode=1777",
-                    "/.pytest_cache": "size=16m,mode=1777",
+                    "/tmp": "size=64m,exec,nosuid,nodev,mode=1777",
+                    "/.cache": "size=16m,nosuid,nodev,noexec,mode=1777",
+                    "/.pytest_cache": "size=16m,nosuid,nodev,noexec,mode=1777",
                 },
                 # Managed manual cleanup
                 "auto_remove": False,
@@ -591,14 +692,7 @@ class SandboxManager:
                     or hasattr(container, "_mock_return_value")
                 )
                 is_wall_clock_timeout = (elapsed >= timeout_seconds - 0.5) or is_mock
-                exc_str = str(wait_exc).lower()
-                is_timeout_exc = (
-                    isinstance(
-                        wait_exc,
-                        (requests.exceptions.Timeout, urllib3.exceptions.ReadTimeoutError),
-                    )
-                    or "timeout" in exc_str
-                )
+                is_timeout_exc = self._is_timeout_exception(wait_exc)
 
                 # Distinguish genuine timeout from premature socket read timeout or daemon failure
                 if is_timeout_exc and is_wall_clock_timeout:
@@ -614,15 +708,23 @@ class SandboxManager:
                         container.kill()
                     except Exception as kill_err:
                         logger.warning("SandboxManager: failed to kill timed-out container: %s", kill_err)
-                        # If container is still running, report controlled infrastructure error
+                        # Verify container terminated; fail closed if still running or inspection fails
+                        still_running = True
                         try:
                             container.reload()
-                            if getattr(container, "status", "") == "running":
-                                raise SandboxUnavailableError(
-                                    f"Infrastructure error: failed to kill timed-out container: {kill_err}"
-                                ) from kill_err
-                        except Exception:
-                            pass
+                            status_val = getattr(container, "status", "")
+                            if isinstance(status_val, str) and status_val.lower() in ("exited", "dead"):
+                                still_running = False
+                        except Exception as reload_err:
+                            raise SandboxUnavailableError(
+                                f"Infrastructure error: failed to kill timed-out container ({kill_err}) "
+                                f"and failed to inspect container state ({reload_err})."
+                            ) from kill_err
+
+                        if still_running:
+                            raise SandboxUnavailableError(
+                                f"Infrastructure error: failed to kill timed-out container: {kill_err}"
+                            ) from kill_err
                     try:
                         container.wait(timeout=10)
                     except Exception:
@@ -637,27 +739,40 @@ class SandboxManager:
 
             duration = time.monotonic() - start_time
 
-            # Capture stdout and stderr separately with bounded streaming and excessive output protection
-            stdout = self._capture_bounded_stream(
+            # Inspect State.OOMKilled after wait and before container removal
+            oom_killed = False
+            try:
+                if hasattr(container, "reload"):
+                    container.reload()
+                attrs = getattr(container, "attrs", None)
+                if isinstance(attrs, dict):
+                    state = attrs.get("State")
+                    if isinstance(state, dict):
+                        oom_flag = state.get("OOMKilled")
+                        if isinstance(oom_flag, bool) and oom_flag:
+                            oom_killed = True
+            except Exception as reload_exc:
+                logger.debug("SandboxManager: could not inspect container OOMKilled state: %s", reload_exc)
+
+            # Capture stdout and stderr concurrently with bounded streaming and excessive output protection
+            stdout, stderr = self._capture_streams_concurrently(
                 container,
-                stream_stdout=True,
-                stream_stderr=False,
                 deadline=deadline,
             )
-            stderr = self._capture_bounded_stream(
-                container,
-                stream_stdout=False,
-                stream_stderr=True,
-                deadline=deadline,
-            )
+
+            if oom_killed:
+                if exit_code == 0:
+                    exit_code = 137
+                stderr = "[SANDBOX OOM KILLED: container exceeded 512m memory limit]\n" + stderr
 
             if timed_out:
                 stderr = f"[SANDBOX TIMEOUT after {timeout_seconds}s]\n" + stderr
 
             logger.info(
-                "SandboxManager: container finished — exit_code=%d, timed_out=%s, duration=%.2fs.",
+                "SandboxManager: container finished — exit_code=%d, timed_out=%s, oom_killed=%s, duration=%.2fs.",
                 exit_code,
                 timed_out,
+                oom_killed,
                 duration,
             )
 
@@ -668,6 +783,7 @@ class SandboxManager:
                 duration_seconds=round(duration, 3),
                 timed_out=timed_out,
                 docker_image=image,
+                oom_killed=oom_killed,
             )
 
         except docker.errors.DockerException as exc:
@@ -788,6 +904,66 @@ class SandboxManager:
     # Private helpers
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _capture_streams_concurrently(
+        cls,
+        container: Any,
+        max_bytes: int = _MAX_OUTPUT_BYTES,
+        deadline: Optional[float] = None,
+        stream_hang_grace_seconds: float = 5.0,
+    ) -> tuple[str, str]:
+        """Concurrently stream stdout and stderr with independent 1 MiB bounds and hang protection."""
+        results: Dict[str, str] = {"stdout": "", "stderr": ""}
+        errors: List[Exception] = []
+        done_events = {
+            "stdout": threading.Event(),
+            "stderr": threading.Event(),
+        }
+
+        def _worker(key: str, s_out: bool, s_err: bool) -> None:
+            try:
+                results[key] = cls._capture_bounded_stream(
+                    container,
+                    stream_stdout=s_out,
+                    stream_stderr=s_err,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done_events[key].set()
+
+        t_out = threading.Thread(target=_worker, args=("stdout", True, False), daemon=True)
+        t_err = threading.Thread(target=_worker, args=("stderr", False, True), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        if deadline is not None:
+            remaining_wait = max(stream_hang_grace_seconds, (deadline - time.monotonic()) + stream_hang_grace_seconds)
+        else:
+            remaining_wait = 30.0
+
+        t_out.join(timeout=remaining_wait)
+        t_err.join(timeout=remaining_wait)
+
+        if not done_events["stdout"].is_set() or not done_events["stderr"].is_set():
+            try:
+                container.kill()
+            except Exception:
+                pass
+            raise SandboxUnavailableError(
+                "Infrastructure error: container log streaming timed out while waiting on hung stream."
+            )
+
+        if errors:
+            first_err = errors[0]
+            if isinstance(first_err, SandboxUnavailableError):
+                raise first_err
+            raise SandboxUnavailableError(f"Container log streaming failure: {first_err}") from first_err
+
+        return results["stdout"], results["stderr"]
+
     @staticmethod
     def _capture_bounded_stream(
         container: Any,
@@ -858,8 +1034,7 @@ class SandboxManager:
 
         except Exception as exc:
             logger.warning("SandboxManager: error streaming container logs: %s", exc)
-            if len(accumulated) == 0:
-                raise SandboxUnavailableError(f"Container log streaming failure: {exc}") from exc
+            raise SandboxUnavailableError(f"Container log streaming failure: {exc}") from exc
 
         decoded = accumulated.decode("utf-8", errors="replace")
         if truncated:

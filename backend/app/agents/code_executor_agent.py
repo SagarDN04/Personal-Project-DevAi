@@ -27,9 +27,25 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from app.agents.code_generation_agent import CodeGenerationAgent, get_code_generation_agent
-from app.agents.patch_validator import PatchValidator, PROTECTED_DIRS, PROTECTED_NAMES
+from app.agents.patch_validator import (
+    PatchValidator,
+    PROTECTED_DIRS,
+    PROTECTED_EXTENSIONS,
+    PROTECTED_NAMES,
+    check_protected_relative_path,
+)
+from app.agents.path_safety import (
+    is_symlink_or_reparse_point,
+    normalize_relative_target,
+    resolve_safe_workspace_target,
+    safe_delete_file,
+    safe_modify_text,
+    safe_write_bytes,
+)
 from app.agents.rollback_manager import RollbackManager, RollbackError
 from app.agents.supervisor_agent import SupervisorAgent, get_supervisor_agent
+from app.agents.task_router import TaskRouter
+from app.agents.test_runner_agent import TestRunnerAgent, get_validation_runner
 from app.core.config import Settings, get_settings
 from app.schemas.execution_schema import (
     ChangeType,
@@ -45,6 +61,7 @@ from app.schemas.execution_schema import (
     ValidationStatus,
 )
 from app.schemas.planning_schema import ExecutionPlanResponse, PlannedTask, RepositoryContext
+from app.schemas.validation_schema import QualityGateDecision, ValidationRecord
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +69,22 @@ logger = logging.getLogger(__name__)
 _EXECUTIONS_DIR = "executions"
 # Filename that persists execution state
 _EXECUTION_STATE_FILENAME = "execution_state.json"
+
+# Security-aware execution workspace clone exclusions
+_CLONE_EXCLUDED_DIRS_LOWER: Set[str] = {
+    d.lower() for d in PROTECTED_DIRS
+} | {"validations"}
+_CLONE_ROOT_METADATA_FILES_LOWER: Set[str] = {
+    "code_index.json",
+    "symbols.json",
+    "dependency_graph.json",
+    "devpilot_analysis.json",
+    "manifest.json",
+    "execution_state.json",
+    ".execution.lock",
+}
+_CLONE_PROTECTED_NAMES_LOWER: Set[str] = {n.lower() for n in PROTECTED_NAMES}
+_CLONE_PROTECTED_EXTENSIONS_LOWER: Set[str] = {e.lower() for e in PROTECTED_EXTENSIONS}
 
 
 class ExecutionError(Exception):
@@ -71,12 +104,24 @@ class CodeExecutorAgent:
         settings: Optional[Settings] = None,
         supervisor: Optional[SupervisorAgent] = None,
         code_gen_agent: Optional[CodeGenerationAgent] = None,
+        test_runner: Optional[TestRunnerAgent] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.supervisor = supervisor or get_supervisor_agent()
         self.code_gen_agent = code_gen_agent or get_code_generation_agent()
+        self.test_runner = test_runner
         self._active_repo_locks: Dict[str, threading.Lock] = {}
         self._lock_registry_mutex = threading.Lock()
+
+    def _get_test_runner(self) -> TestRunnerAgent:
+        if self.test_runner is not None:
+            return self.test_runner
+        default_runner = get_validation_runner()
+        if str(Path(default_runner.settings.WORKSPACE_DIR).resolve()) == str(
+            Path(self.settings.WORKSPACE_DIR).resolve()
+        ):
+            return default_runner
+        return TestRunnerAgent(settings=self.settings)
 
     # ------------------------------------------------------------------
     # Public interface
@@ -151,6 +196,12 @@ class CodeExecutorAgent:
                 "Retrieve the existing execution or rollback before retrying."
             )
 
+        # Dependency graph validation BEFORE mutating filesystem or creating execution workspace
+        try:
+            computed_stages = TaskRouter().validate_and_compute_stages(plan.tasks)
+        except ValueError as exc:
+            raise ExecutionError(f"Invalid plan task dependency graph: {exc}") from exc
+
         execution_id = str(uuid.uuid4())
         started_at = datetime.now(timezone.utc).isoformat()
 
@@ -188,67 +239,170 @@ class CodeExecutorAgent:
         files_modified: List[str] = []
         files_deleted: List[str] = []
 
-        # Execute tasks in plan order
         tasks_by_id: Dict[str, PlannedTask] = {t.task_id: t for t in plan.tasks}
-        ordered_task_ids: List[str] = [
-            tid for stage in plan.execution_order for tid in stage
-        ]
-        # Include any tasks not in execution_order
-        for t in plan.tasks:
-            if t.task_id not in ordered_task_ids:
-                ordered_task_ids.append(t.task_id)
+        ordered_task_ids = self._resolve_execution_order(
+            plan=plan, tasks_by_id=tasks_by_id, computed_stages=computed_stages
+        )
+
+        task_outcomes: Dict[str, TaskExecutionResult] = {}
+        pre_satisfied_planning_tasks: Set[str] = set()
+        blocked_task_ids: Set[str] = set()
+        workspace_mutation_seq = 0
+        last_tested_mutation_seq: Optional[int] = None
+        last_validation_record: Optional[ValidationRecord] = None
+        active_runner: Optional[TestRunnerAgent] = None
 
         for task_id in ordered_task_ids:
             task = tasks_by_id.get(task_id)
             if task is None:
                 continue
 
-            # Only Developer Agent tasks generate code changes
-            if task.assigned_agent not in ("Developer Agent", "developer agent"):
-                task_results.append(
-                    TaskExecutionResult(
-                        task_id=task.task_id,
-                        task_title=task.title,
-                        status=TaskExecutionStatus.SKIPPED,
-                        started_at=datetime.now(timezone.utc).isoformat(),
-                        completed_at=datetime.now(timezone.utc).isoformat(),
-                    )
+            # 1. Dependency gate: block if any prerequisite failed, was blocked/skipped, or is unresolved
+            block_reason = self._check_task_dependencies(
+                task=task,
+                task_outcomes=task_outcomes,
+                pre_satisfied_planning_tasks=pre_satisfied_planning_tasks,
+            )
+            if block_reason:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                blocked_result = TaskExecutionResult(
+                    task_id=task.task_id,
+                    task_title=task.title,
+                    status=TaskExecutionStatus.SKIPPED,
+                    error_message=block_reason,
+                    started_at=now_iso,
+                    completed_at=now_iso,
+                )
+                task_results.append(blocked_result)
+                task_outcomes[task.task_id] = blocked_result
+                blocked_task_ids.add(task.task_id)
+                logger.warning(
+                    "Task %s blocked before execution: %s", task.task_id, block_reason
                 )
                 continue
 
-            task_result = self._execute_task(
-                task=task,
-                repo_context=repo_context,
-                exec_workspace=exec_workspace,
-                validator=validator,
-                rollback_mgr=rollback_mgr,
-                approved_task_ids=approved_task_ids,
-                files_created=files_created,
-                files_modified=files_modified,
-                files_deleted=files_deleted,
-            )
-            task_results.append(task_result)
+            role = (task.assigned_agent or "").strip().lower()
 
-        # Determine final status
+            # 2. Dispatch Developer Agent tasks
+            if role == "developer agent":
+                task_result = self._execute_task(
+                    task=task,
+                    repo_context=repo_context,
+                    exec_workspace=exec_workspace,
+                    validator=validator,
+                    rollback_mgr=rollback_mgr,
+                    approved_task_ids=approved_task_ids,
+                    files_created=files_created,
+                    files_modified=files_modified,
+                    files_deleted=files_deleted,
+                )
+                if (
+                    task_result.status == TaskExecutionStatus.COMPLETED
+                    and task_result.changes_applied
+                ):
+                    workspace_mutation_seq += 1
+                task_results.append(task_result)
+                task_outcomes[task.task_id] = task_result
+                continue
+
+            # 3. Dispatch Testing Agent tasks through TestRunnerAgent + SandboxManager
+            if role == "testing agent":
+                has_prior_problem = bool(blocked_task_ids) or any(
+                    r.status == TaskExecutionStatus.FAILED for r in task_results
+                )
+                pre_val_status = (
+                    ExecutionStatus.PARTIALLY_COMPLETED
+                    if has_prior_problem
+                    else ExecutionStatus.COMPLETED
+                )
+                runner = active_runner or self._get_test_runner()
+                active_runner = runner
+                if (
+                    last_validation_record is not None
+                    and last_tested_mutation_seq == workspace_mutation_seq
+                ):
+                    record = last_validation_record
+                else:
+                    record = runner.run_task_validation(
+                        repository_id=repository_id,
+                        execution_id=execution_id,
+                        task_id=task.task_id,
+                        pre_validation_status=pre_val_status,
+                    )
+                    last_tested_mutation_seq = workspace_mutation_seq
+                    last_validation_record = record
+
+                task_result = self._validation_record_to_task_result(task, record)
+                task_results.append(task_result)
+                task_outcomes[task.task_id] = task_result
+                continue
+
+            # 4. Pre-execution planning analysis already satisfied in SupervisorAgent.create_plan
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if role == "code analyst" and plan.repository_analysis is not None:
+                pre_satisfied_planning_tasks.add(task.task_id)
+                skip_result = TaskExecutionResult(
+                    task_id=task.task_id,
+                    task_title=task.title,
+                    status=TaskExecutionStatus.SKIPPED,
+                    started_at=now_iso,
+                    completed_at=now_iso,
+                )
+                task_results.append(skip_result)
+                task_outcomes[task.task_id] = skip_result
+                continue
+
+            # 5. Advisory review / unsupported roles
+            skip_msg = (
+                None
+                if role in ("code review agent", "planning agent", "risk analyzer")
+                else f"Unsupported assigned agent role '{task.assigned_agent}'."
+            )
+            skip_result = TaskExecutionResult(
+                task_id=task.task_id,
+                task_title=task.title,
+                status=TaskExecutionStatus.SKIPPED,
+                error_message=skip_msg,
+                started_at=now_iso,
+                completed_at=now_iso,
+            )
+            task_results.append(skip_result)
+            task_outcomes[task.task_id] = skip_result
+
+        # Determine accurate final execution status
+        advisory_non_exec_roles = {"code review agent", "planning agent", "risk analyzer"}
         completed = sum(
             1 for r in task_results if r.status == TaskExecutionStatus.COMPLETED
         )
         failed = sum(
             1 for r in task_results if r.status == TaskExecutionStatus.FAILED
         )
-        developer_tasks = sum(
-            1 for r in task_results if r.status != TaskExecutionStatus.SKIPPED
+        blocked_or_unrun_required = sum(
+            1
+            for r in task_results
+            if r.status == TaskExecutionStatus.SKIPPED
+            and (
+                r.task_id in blocked_task_ids
+                or (
+                    r.task_id not in pre_satisfied_planning_tasks
+                    and (tasks_by_id[r.task_id].assigned_agent or "").strip().lower()
+                    not in advisory_non_exec_roles
+                )
+            )
         )
 
-        if failed == 0 and developer_tasks > 0:
+        top_level_error: Optional[str] = None
+        if failed == 0 and blocked_or_unrun_required == 0 and completed > 0:
             overall_status = ExecutionStatus.COMPLETED
-        elif failed > 0 and completed > 0:
+        elif completed > 0 and (failed > 0 or blocked_or_unrun_required > 0):
             overall_status = ExecutionStatus.PARTIALLY_COMPLETED
-        elif failed > 0 and completed == 0:
-            overall_status = ExecutionStatus.FAILED
         else:
-            # All tasks were skipped (no developer tasks)
-            overall_status = ExecutionStatus.COMPLETED
+            overall_status = ExecutionStatus.FAILED
+            if failed == 0:
+                top_level_error = (
+                    "Execution did not complete any required tasks "
+                    "(tasks were skipped or blocked)."
+                )
 
         completed_at = datetime.now(timezone.utc).isoformat()
 
@@ -264,10 +418,14 @@ class CodeExecutorAgent:
             total_tasks=len(plan.tasks),
             completed_tasks=completed,
             failed_tasks=failed,
+            error_message=top_level_error,
             started_at=started_at,
             completed_at=completed_at,
         )
         self._persist_execution(repository_id, plan_id, execution_id, response)
+
+        if last_validation_record is not None and active_runner is not None:
+            active_runner.sync_execution_outcome(repository_id, execution_id, overall_status)
 
         logger.info(
             "Execution %s completed with status %s (%d completed, %d failed).",
@@ -402,6 +560,107 @@ class CodeExecutorAgent:
         )
 
     # ------------------------------------------------------------------
+    # Dependency ordering, validation, and testing dispatch helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_execution_order(
+        plan: ExecutionPlanResponse,
+        tasks_by_id: Dict[str, PlannedTask],
+        computed_stages: List[List[str]],
+    ) -> List[str]:
+        """Use plan.execution_order if topologically valid, else fall back to computed_stages."""
+        topo_order = [tid for stage in computed_stages for tid in stage]
+        candidate: List[str] = []
+        seen: Set[str] = set()
+        for stage in plan.execution_order:
+            for tid in stage:
+                if tid in tasks_by_id and tid not in seen:
+                    candidate.append(tid)
+                    seen.add(tid)
+        for tid in topo_order:
+            if tid not in seen:
+                candidate.append(tid)
+                seen.add(tid)
+
+        position = {tid: idx for idx, tid in enumerate(candidate)}
+        for tid in candidate:
+            for dep in tasks_by_id[tid].dependencies:
+                if dep not in position or position[dep] >= position[tid]:
+                    return topo_order
+        return candidate
+
+    @staticmethod
+    def _check_task_dependencies(
+        task: PlannedTask,
+        task_outcomes: Dict[str, TaskExecutionResult],
+        pre_satisfied_planning_tasks: Set[str],
+    ) -> Optional[str]:
+        """Return a descriptive block reason if any dependency did not succeed."""
+        for dep_id in task.dependencies:
+            if dep_id in pre_satisfied_planning_tasks:
+                continue
+            dep_res = task_outcomes.get(dep_id)
+            if dep_res is None:
+                return f"Blocked: prerequisite dependency '{dep_id}' is unresolved."
+            if dep_res.status == TaskExecutionStatus.COMPLETED:
+                continue
+            if dep_res.status == TaskExecutionStatus.FAILED:
+                detail = dep_res.error_message or "task failed"
+                return f"Blocked: prerequisite dependency '{dep_id}' failed ({detail})."
+            if dep_res.error_message and dep_res.error_message.startswith("Blocked:"):
+                return (
+                    f"Blocked: transitive prerequisite dependency '{dep_id}' was blocked "
+                    f"({dep_res.error_message})."
+                )
+            return (
+                f"Blocked: prerequisite dependency '{dep_id}' was skipped/not completed "
+                f"(status={dep_res.status.value})."
+            )
+        return None
+
+    @staticmethod
+    def _validation_record_to_task_result(
+        task: PlannedTask, record: ValidationRecord
+    ) -> TaskExecutionResult:
+        """Convert a ValidationRecord produced by TestRunnerAgent into a TaskExecutionResult."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if record.quality_gate_decision == QualityGateDecision.PASSED:
+            return TaskExecutionResult(
+                task_id=task.task_id,
+                task_title=task.title,
+                status=TaskExecutionStatus.COMPLETED,
+                started_at=record.created_at,
+                completed_at=record.completed_at or now_iso,
+            )
+
+        details: List[str] = [
+            f"Quality gate decision: {record.quality_gate_decision.value}",
+            f"framework={record.framework.value}",
+        ]
+        if record.blocked_reason:
+            details.append(record.blocked_reason)
+        if record.oom_killed:
+            details.append("container OOM killed")
+        if record.timed_out:
+            details.append("sandbox timed out")
+        if record.parsed_result:
+            details.append(
+                f"passed={record.parsed_result.passed}, failed={record.parsed_result.failed}, errors={record.parsed_result.errors}"
+            )
+        if record.exit_code is not None:
+            details.append(f"exit_code={record.exit_code}")
+
+        return TaskExecutionResult(
+            task_id=task.task_id,
+            task_title=task.title,
+            status=TaskExecutionStatus.FAILED,
+            error_message="; ".join(details),
+            started_at=record.created_at,
+            completed_at=record.completed_at or now_iso,
+        )
+
+    # ------------------------------------------------------------------
     # Task execution
     # ------------------------------------------------------------------
 
@@ -510,71 +769,66 @@ class CodeExecutorAgent:
         files_deleted: List[str],
     ) -> None:
         """Apply a single validated CodeChange to the isolated workspace."""
-        # Immediate pre-write TOCTOU verification
+        # Immediate pre-write TOCTOU verification via cross-platform path_safety
+        clean_rel, clean_parts = normalize_relative_target(
+            change.target_file, error_cls=ExecutionError
+        )
+
+        # 1. Block protected directories and metadata before touching disk (case-insensitive)
+        protection_err = check_protected_relative_path(clean_parts)
+        if protection_err:
+            raise ExecutionError(f"Write blocked: {protection_err}")
+
+        # 2. Containment, symlink/junction block, and hardlink verification
         resolved_ws = exec_workspace.resolve()
-        target = (exec_workspace / change.target_file).resolve()
+        target = resolve_safe_workspace_target(
+            exec_workspace,
+            clean_rel,
+            check_existing_hardlink=True,
+            error_cls=ExecutionError,
+        )
+        rel_to_ws = target.relative_to(resolved_ws)
+        resolved_protection_err = check_protected_relative_path(rel_to_ws.parts)
+        if resolved_protection_err:
+            raise ExecutionError(f"Write blocked: {resolved_protection_err}")
 
-        # 1. Workspace containment
-        try:
-            rel_to_ws = target.relative_to(resolved_ws)
-        except ValueError:
-            raise ExecutionError(
-                f"Path escape blocked during apply: '{change.target_file}'."
-            )
-
-        # 2. Block protected directories and metadata (including _rollback, executions, manifest.json)
-        for part in rel_to_ws.parts:
-            if part in PROTECTED_DIRS:
-                raise ExecutionError(
-                    f"Write blocked: target '{change.target_file}' passes through protected system directory '{part}'."
-                )
-        if target.name in PROTECTED_NAMES:
-            raise ExecutionError(
-                f"Write blocked: target '{target.name}' is a protected file."
-            )
-
-        # 3. Symlink check immediately before write (TOCTOU defense against symlink race attacks)
-        if target.is_symlink():
-            raise ExecutionError(
-                f"Symlink detected at target path '{change.target_file}' immediately before write."
-            )
-        for parent in (exec_workspace / change.target_file).parents:
-            if parent == exec_workspace:
-                break
-            if parent.is_symlink():
-                raise ExecutionError(
-                    f"Symlink ancestor detected in path '{change.target_file}'."
-                )
-
-        # 4. Hard link check (defense against hard link corruption)
-        if target.exists():
-            stat_res = target.stat()
-            if hasattr(stat_res, "st_nlink") and stat_res.st_nlink > 1:
-                raise ExecutionError(
-                    f"Hard link detected on target '{change.target_file}' (links: {stat_res.st_nlink}). Write blocked."
-                )
-
+        # 3. Descriptor-relative / inode-verified filesystem mutations
         if change.change_type == ChangeType.CREATE:
+            safe_write_bytes(
+                exec_workspace,
+                clean_rel,
+                (change.new_content or "").encode("utf-8"),
+                create_parents=True,
+                allow_existing=False,
+                error_cls=ExecutionError,
+            )
             rollback_mgr.record_created(change.target_file)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(change.new_content or "", encoding="utf-8")
             if change.target_file not in files_created:
                 files_created.append(change.target_file)
             logger.info("CREATE applied: '%s'.", change.target_file)
 
         elif change.change_type == ChangeType.MODIFY:
             rollback_mgr.record_before_modify(change.target_file)
-            patched = self._apply_unified_diff(
-                original_path=target, diff_text=change.unified_diff
+            safe_modify_text(
+                exec_workspace,
+                clean_rel,
+                lambda original: CodeExecutorAgent._apply_diff_text(
+                    original, change.unified_diff, target.name
+                ),
+                error_cls=ExecutionError,
             )
-            target.write_text(patched, encoding="utf-8")
             if change.target_file not in files_modified:
                 files_modified.append(change.target_file)
             logger.info("MODIFY applied: '%s'.", change.target_file)
 
         elif change.change_type == ChangeType.DELETE:
             rollback_mgr.record_before_delete(change.target_file)
-            target.unlink()
+            safe_delete_file(
+                exec_workspace,
+                clean_rel,
+                missing_ok=False,
+                error_cls=ExecutionError,
+            )
             if change.target_file not in files_deleted:
                 files_deleted.append(change.target_file)
             logger.info("DELETE applied: '%s'.", change.target_file)
@@ -585,18 +839,17 @@ class CodeExecutorAgent:
 
     @staticmethod
     def _apply_unified_diff(original_path: Path, diff_text: str) -> str:
-        """Apply a unified diff to the existing file content.
-
-        This is a pure-Python implementation that handles the common subset of
-        unified diff format used by LLM-generated patches.  It operates on
-        file lines (not hunks with offsets) for maximum robustness.
-
-        Strategy: attempt Python ``patch`` library if available; otherwise fall
-        back to a line-match-and-replace approach.
-        """
+        """Apply a unified diff to the existing file content on disk."""
         original_text = original_path.read_text(encoding="utf-8", errors="replace")
+        return CodeExecutorAgent._apply_diff_text(
+            original_text, diff_text, original_path.name
+        )
 
-        # Attempt using the 'patch' stdlib-like approach via patching on content
+    @staticmethod
+    def _apply_diff_text(
+        original_text: str, diff_text: str, display_name: str = "target"
+    ) -> str:
+        """Apply a unified diff string to *original_text* in memory."""
         try:
             return CodeExecutorAgent._apply_diff_via_patch_lib(
                 original_text, diff_text
@@ -608,7 +861,7 @@ class CodeExecutorAgent:
             return CodeExecutorAgent._apply_diff_hunks(original_text, diff_text)
         except Exception as exc:
             raise ExecutionError(
-                f"Failed to apply unified diff to '{original_path.name}': {exc}"
+                f"Failed to apply unified diff to '{display_name}': {exc}"
             ) from exc
 
     @staticmethod
@@ -725,9 +978,28 @@ class CodeExecutorAgent:
     # Workspace management
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _validate_workspace_id(value: str, label: str) -> str:
+        if (
+            not value
+            or not isinstance(value, str)
+            or "/" in value
+            or "\\" in value
+            or ".." in value
+            or "\x00" in value
+        ):
+            raise ExecutionError(f"Invalid {label} identifier: '{value}'.")
+        return value
+
     def _get_source_repo_path(self, repository_id: str) -> Path:
         """Return the original (read-only) repository workspace path."""
-        path = Path(self.settings.WORKSPACE_DIR) / repository_id
+        self._validate_workspace_id(repository_id, "repository_id")
+        ws_root = Path(self.settings.WORKSPACE_DIR).resolve()
+        path = (ws_root / repository_id).resolve()
+        try:
+            path.relative_to(ws_root)
+        except ValueError as exc:
+            raise ExecutionError(f"Repository path escapes workspace root: '{repository_id}'.") from exc
         if not path.exists():
             raise FileNotFoundError(
                 f"Repository workspace '{repository_id}' does not exist."
@@ -735,31 +1007,68 @@ class CodeExecutorAgent:
         return path
 
     def _get_execution_workspace(self, repository_id: str, execution_id: str) -> Path:
-        return (
-            Path(self.settings.WORKSPACE_DIR)
-            / repository_id
-            / _EXECUTIONS_DIR
-            / execution_id
-        )
+        self._validate_workspace_id(repository_id, "repository_id")
+        self._validate_workspace_id(execution_id, "execution_id")
+        ws_root = Path(self.settings.WORKSPACE_DIR).resolve()
+        exec_path = ws_root / repository_id / _EXECUTIONS_DIR / execution_id
+        try:
+            exec_path.resolve(strict=False).relative_to(ws_root)
+        except ValueError as exc:
+            raise ExecutionError(f"Execution workspace escapes root: '{execution_id}'.") from exc
+        return exec_path
 
     def _create_execution_workspace(
         self, repository_id: str, execution_id: str, source_path: Path
     ) -> Path:
         """Create an isolated copy of the repository for this execution."""
+        if is_symlink_or_reparse_point(source_path):
+            raise ExecutionError(
+                f"Source repository workspace '{source_path}' is an unsafe symlink/reparse point."
+            )
         exec_workspace = self._get_execution_workspace(repository_id, execution_id)
         exec_workspace.mkdir(parents=True, exist_ok=True)
+        if is_symlink_or_reparse_point(exec_workspace):
+            raise ExecutionError(
+                f"Execution workspace '{exec_workspace}' is an unsafe symlink/reparse point."
+            )
 
-        # Copy only the actual project files, not plans/ executions/ _rollback/
-        ignore = shutil.ignore_patterns(
-            "plans", _EXECUTIONS_DIR, "_rollback", "*.json", "__pycache__"
-        )
-        # We copy directory contents, not the directory itself
+        source_resolved = source_path.resolve()
+
+        def _should_exclude_entry(entry_path: Path, is_root: bool) -> bool:
+            if is_symlink_or_reparse_point(entry_path):
+                logger.warning(
+                    "Skipping symlink/reparse point during workspace copy: %s",
+                    entry_path,
+                )
+                return True
+            name_norm = entry_path.name.rstrip(". ").lower()
+            if entry_path.is_dir():
+                return name_norm in _CLONE_EXCLUDED_DIRS_LOWER
+            if is_root and name_norm in _CLONE_ROOT_METADATA_FILES_LOWER:
+                return True
+            if name_norm in _CLONE_PROTECTED_NAMES_LOWER or name_norm.startswith(".env"):
+                return True
+            if Path(name_norm).suffix in _CLONE_PROTECTED_EXTENSIONS_LOWER:
+                return True
+            return False
+
+        def _safe_ignore(directory: str, names: List[str]) -> List[str]:
+            dir_path = Path(directory)
+            is_root = dir_path.resolve() == source_resolved
+            return [n for n in names if _should_exclude_entry(dir_path / n, is_root=is_root)]
+
         for item in source_path.iterdir():
-            if item.name in ("plans", _EXECUTIONS_DIR, "_rollback"):
+            if _should_exclude_entry(item, is_root=True):
                 continue
             dest = exec_workspace / item.name
             if item.is_dir():
-                shutil.copytree(str(item), str(dest), ignore=ignore, dirs_exist_ok=True)
+                shutil.copytree(
+                    str(item),
+                    str(dest),
+                    symlinks=False,
+                    ignore=_safe_ignore,
+                    dirs_exist_ok=True,
+                )
             elif item.is_file():
                 shutil.copy2(str(item), str(dest))
 

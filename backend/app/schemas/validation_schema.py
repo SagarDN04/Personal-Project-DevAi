@@ -29,6 +29,8 @@ class TestFramework(str, Enum):
     PYTEST = "pytest"
     UNITTEST = "unittest"
     NPM_TEST = "npm_test"
+    JEST = "jest"
+    VITEST = "vitest"
     MAVEN = "maven"
     GRADLE = "gradle"
     UNKNOWN = "unknown"
@@ -121,6 +123,10 @@ class ValidationRecord(BaseModel):
         default=False,
         description="True when the sandbox exceeded its timeout limit.",
     )
+    oom_killed: bool = Field(
+        default=False,
+        description="True when the sandbox container was killed by the OOM killer.",
+    )
     stdout: str = Field(
         default="",
         description="Captured stdout from sandbox (truncated to 50 000 characters).",
@@ -166,6 +172,14 @@ class ValidationRecord(BaseModel):
         None,
         description="Human-readable reason when quality_gate_decision is BLOCKED.",
     )
+    planned_task_id: Optional[str] = Field(
+        default=None,
+        description="Planned Testing Agent task ID if executed during plan execution.",
+    )
+    validation_endpoint_consumed: bool = Field(
+        default=True,
+        description="Whether the explicit validation API/caller has already claimed this record.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +204,8 @@ class ValidationResponse(BaseModel):
     message: str = Field(default="Validation complete.")
     llm_explanation: Optional[str] = None
     blocked_reason: Optional[str] = None
+    timed_out: bool = False
+    oom_killed: bool = False
 
 
 class ValidationStatusResponse(BaseModel):
@@ -204,6 +220,7 @@ class ValidationStatusResponse(BaseModel):
     execution_scope: str = "FULL"
     exit_code: Optional[int] = None
     timed_out: bool = False
+    oom_killed: bool = False
     duration_seconds: Optional[float] = None
     created_at: str
     completed_at: Optional[str] = None
@@ -221,6 +238,7 @@ class ValidationReportResponse(BaseModel):
     execution_scope: str = "FULL"
     exit_code: Optional[int] = None
     timed_out: bool = False
+    oom_killed: bool = False
     stdout: str
     stderr: str
     parsed_result: ParsedTestResult

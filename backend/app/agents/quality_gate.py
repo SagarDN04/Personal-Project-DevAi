@@ -39,25 +39,31 @@ class QualityGate:
         sandbox_blocked: bool,
         framework: TestFramework,
         execution_status: ExecutionStatus = ExecutionStatus.COMPLETED,
+        oom_killed: bool = False,
+        timed_out: bool = False,
     ) -> QualityGateDecision:
         """Return a QualityGateDecision based on objective evidence.
 
         Args:
-            parsed:          Parsed numeric test result from ResultAnalyzer.
-            exit_code:       Container exit code; None when sandbox was blocked.
-            sandbox_blocked: True if SandboxUnavailableError was raised.
-            framework:       The detected test framework (for logging context).
+            parsed:           Parsed numeric test result from ResultAnalyzer.
+            exit_code:        Container exit code; None when sandbox was blocked.
+            sandbox_blocked:  True if SandboxUnavailableError was raised.
+            framework:        The detected test framework (for logging context).
             execution_status: Execution status of the target run (COMPLETED or PARTIALLY_COMPLETED).
+            oom_killed:       True if the container was terminated by the kernel OOM killer.
+            timed_out:        True if the container exceeded the sandbox execution deadline.
 
         Returns:
             QualityGateDecision — PASSED, FAILED, BLOCKED, or INCOMPLETE.
         """
         logger.info(
             "QualityGate.evaluate: framework=%s sandbox_blocked=%s exit_code=%s "
-            "is_complete=%s passed=%d failed=%d errors=%d execution_status=%s",
+            "oom_killed=%s timed_out=%s is_complete=%s passed=%d failed=%d errors=%d execution_status=%s",
             framework.value,
             sandbox_blocked,
             exit_code,
+            oom_killed,
+            timed_out,
             parsed.is_complete,
             parsed.passed,
             parsed.failed,
@@ -70,7 +76,22 @@ class QualityGate:
             logger.info("QualityGate: decision=BLOCKED (sandbox unavailable).")
             return QualityGateDecision.BLOCKED
 
-        # Rule 2: Confirmed failure — non-zero exit code or any parsed failures/errors → FAILED
+        # Rule 2: OOM termination or sandbox timeout can NEVER pass, even if partial stdout looks green
+        if oom_killed is True:
+            logger.info(
+                "QualityGate: decision=FAILED (oom_killed=True, exit_code=%s).",
+                exit_code,
+            )
+            return QualityGateDecision.FAILED
+
+        if timed_out is True:
+            logger.info(
+                "QualityGate: decision=FAILED (timed_out=True, exit_code=%s).",
+                exit_code,
+            )
+            return QualityGateDecision.FAILED
+
+        # Rule 3: Confirmed failure — non-zero exit code or any parsed failures/errors → FAILED
         # Security invariant: Never hide a confirmed test failure even if output parsing was incomplete.
         if (exit_code is not None and exit_code != 0) or parsed.failed > 0 or parsed.errors > 0:
             logger.info(

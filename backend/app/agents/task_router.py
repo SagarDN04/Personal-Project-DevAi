@@ -47,24 +47,28 @@ class TaskRouter:
 
         return "Developer Agent"
 
-    def validate_and_stage_tasks(self, tasks: List[PlannedTask]) -> Tuple[List[PlannedTask], List[List[str]]]:
-        """Validate task graph, assign agents, and compute topologically sorted execution stages.
-
-        Args:
-            tasks: List of PlannedTask items.
-
-        Returns:
-            Tuple of (updated tasks with validated agents, execution stages as List[List[task_id]]).
+    def validate_and_compute_stages(self, tasks: List[PlannedTask]) -> List[List[str]]:
+        """Validate task IDs, dependencies, and compute topologically sorted stages.
 
         Raises:
-            ValueError: If a task depends on a non-existent task ID, or if circular task dependencies exist.
+            ValueError: If duplicate task IDs, empty task IDs, non-existent prerequisite IDs,
+                        self-dependencies, or circular dependencies are present.
         """
-        task_map: Dict[str, PlannedTask] = {t.task_id: t for t in tasks}
+        seen_ids: Set[str] = set()
+        task_map: Dict[str, PlannedTask] = {}
+        for task in tasks:
+            tid = (task.task_id or "").strip()
+            if not tid:
+                raise ValueError("Task ID cannot be empty.")
+            if tid in seen_ids:
+                raise ValueError(f"Duplicate task_id detected in planned tasks: '{tid}'.")
+            seen_ids.add(tid)
+            task_map[tid] = task
+
         task_ids = set(task_map.keys())
 
-        # 1. Validate that all dependencies exist and update agent assignments
+        # 1. Validate that all dependencies exist and are not self-referential
         for task in tasks:
-            task.assigned_agent = self.assign_agent(task)
             for dep in task.dependencies:
                 if dep not in task_ids:
                     raise ValueError(
@@ -73,13 +77,13 @@ class TaskRouter:
                 if dep == task.task_id:
                     raise ValueError(f"Task '{task.task_id}' cannot depend on itself.")
 
-        # 2. Build dependency graph for topological staging
-        # in_degree: number of prerequisite tasks remaining
+        # 2. Build deduplicated dependency graph for topological staging
         in_degree: Dict[str, int] = {t_id: 0 for t_id in task_ids}
         dependents: Dict[str, List[str]] = defaultdict(list)
 
         for task in tasks:
-            for dep in task.dependencies:
+            unique_deps = list(dict.fromkeys(task.dependencies))
+            for dep in unique_deps:
                 dependents[dep].append(task.task_id)
                 in_degree[task.task_id] += 1
 
@@ -89,7 +93,6 @@ class TaskRouter:
         processed_count = 0
 
         while current_queue:
-            # All tasks currently in queue have 0 unmet prerequisites and can run concurrently
             stage_tasks = list(current_queue)
             current_queue.clear()
             stages.append(sorted(stage_tasks))
@@ -112,5 +115,23 @@ class TaskRouter:
                 f"Circular dependency detected in planned tasks involving: {unprocessed}"
             )
 
+        return stages
+
+    def validate_and_stage_tasks(self, tasks: List[PlannedTask]) -> Tuple[List[PlannedTask], List[List[str]]]:
+        """Validate task graph, assign agents, and compute topologically sorted execution stages.
+
+        Args:
+            tasks: List of PlannedTask items.
+
+        Returns:
+            Tuple of (updated tasks with validated agents, execution stages as List[List[task_id]]).
+
+        Raises:
+            ValueError: If duplicate task IDs, non-existent dependencies, self-dependencies,
+                        or circular task dependencies exist.
+        """
+        stages = self.validate_and_compute_stages(tasks)
+        for task in tasks:
+            task.assigned_agent = self.assign_agent(task)
         return tasks, stages
 
