@@ -5,18 +5,54 @@ and recording user authorization/approval.
 """
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from pathlib import Path
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.agents.supervisor_agent import SupervisorAgent, get_supervisor_agent
+from app.agents.supervisor_agent import SupervisorAgent, get_supervisor_agent, resolve_supervisor_agent
+from app.core.config import Settings, get_settings
+from app.core.security import ActorContext, authorize_route_repository_access, get_current_actor
 from app.schemas.planning_schema import (
     ExecutionPlanResponse,
     PlanApprovalResponse,
     PlanningRequest,
+    RequirementsAnalyzeResponse,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/planning", tags=["Planning & Multi-Agent System"])
+
+
+@router.post(
+    "/{repository_id}/analyze-requirements",
+    response_model=RequirementsAnalyzeResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Analyze requirements & detect architecture or ambiguities",
+)
+async def analyze_requirements(
+    repository_id: str,
+    request_data: PlanningRequest,
+    request: Request,
+    supervisor: SupervisorAgent = Depends(get_supervisor_agent),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
+) -> RequirementsAnalyzeResponse:
+    """Analyze natural-language project requirements and produce architecture + ambiguities."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="analyze_requirements"
+    )
+    if (
+        get_supervisor_agent not in request.app.dependency_overrides
+        and Path(supervisor.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        supervisor = resolve_supervisor_agent(settings)
+    try:
+        data = supervisor.analyze_requirements(repository_id=repository_id, planning_request=request_data)
+        return RequirementsAnalyzeResponse(**data)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post(
@@ -39,9 +75,20 @@ router = APIRouter(prefix="/api/planning", tags=["Planning & Multi-Agent System"
 async def generate_plan(
     repository_id: str,
     request_data: PlanningRequest,
+    request: Request,
     supervisor: SupervisorAgent = Depends(get_supervisor_agent),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> ExecutionPlanResponse:
     """Generate structured engineering implementation plan."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="generate_plan"
+    )
+    if (
+        get_supervisor_agent not in request.app.dependency_overrides
+        and Path(supervisor.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        supervisor = resolve_supervisor_agent(settings)
     try:
         return supervisor.create_plan(
             repository_id=repository_id,
@@ -79,9 +126,20 @@ async def generate_plan(
 async def get_plan(
     repository_id: str,
     plan_id: str,
+    request: Request,
     supervisor: SupervisorAgent = Depends(get_supervisor_agent),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> ExecutionPlanResponse:
     """Retrieve existing execution plan."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_plan"
+    )
+    if (
+        get_supervisor_agent not in request.app.dependency_overrides
+        and Path(supervisor.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        supervisor = resolve_supervisor_agent(settings)
     try:
         return supervisor.get_plan(repository_id=repository_id, plan_id=plan_id)
     except FileNotFoundError as exc:
@@ -114,9 +172,20 @@ async def get_plan(
 async def approve_plan(
     repository_id: str,
     plan_id: str,
+    request: Request,
     supervisor: SupervisorAgent = Depends(get_supervisor_agent),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> PlanApprovalResponse:
     """Approve execution plan without executing code modifications."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="approve_plan"
+    )
+    if (
+        get_supervisor_agent not in request.app.dependency_overrides
+        and Path(supervisor.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        supervisor = resolve_supervisor_agent(settings)
     try:
         return supervisor.approve_plan(repository_id=repository_id, plan_id=plan_id)
     except FileNotFoundError as exc:

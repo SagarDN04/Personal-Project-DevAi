@@ -12,8 +12,9 @@ import {
 import { IconButton } from '@/components/ui/IconButton'
 import { Badge } from '@/components/ui/Badge'
 import { useToast } from '@/components/ui/Toast'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/apiClient'
+import { ToolExecutionTrace } from '@/types/api'
 import { WorkspaceFile } from './types'
 
 interface Message {
@@ -22,6 +23,10 @@ interface Message {
   text: string
   timestamp: string
   fileContext?: string
+  modeUsed?: string | null
+  accessedFiles?: string[]
+  modifiedFiles?: string[]
+  toolsUsed?: ToolExecutionTrace[]
 }
 
 interface AIAssistantProps {
@@ -36,6 +41,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
   repoName,
   selectedFile,
 }) => {
+  const queryClient = useQueryClient()
   const { addToast } = useToast()
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const [inputPrompt, setInputPrompt] = useState('')
@@ -44,7 +50,9 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
   const createWelcomeMessage = (): Message => ({
     id: 'welcome-msg',
     sender: 'assistant',
-    text: `Hello! I am DevPilot AI, your autonomous software engineering assistant. I am connected to '${repoName || projectId}' and ready to assist with architecture analysis, task decomposition, and sandbox test validation.`,
+    text: `Hello! I am DevPilot AI, your repository-aware engineering assistant connected directly to '${
+      repoName || projectId
+    }'. Ask me to analyze the architecture, inspect routes or database models, audit security, or implement and test changes.`,
     timestamp: 'Ready',
   })
 
@@ -55,30 +63,63 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
     queryFn: api.getHealth,
   })
 
-  // Reset conversation context when switching repositories
+  const { data: savedHistory } = useQuery({
+    queryKey: ['ai-history', projectId],
+    queryFn: () => api.getConversationHistory(projectId),
+    enabled: Boolean(projectId),
+    retry: false,
+  })
+
+  // Reset and hydrate per-repository + per-user conversation context
   useEffect(() => {
-    setMessages([createWelcomeMessage()])
-  }, [projectId, repoName])
+    const welcome = createWelcomeMessage()
+    if (savedHistory && savedHistory.length > 0) {
+      setMessages([
+        welcome,
+        ...savedHistory.map((item) => ({
+          id: item.id,
+          sender: item.sender,
+          text: item.text,
+          timestamp: item.created_at ? new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Saved',
+          modeUsed: item.mode_used,
+          accessedFiles: item.accessed_files,
+          modifiedFiles: item.modified_files,
+        })),
+      ])
+    } else {
+      setMessages([welcome])
+    }
+  }, [projectId, repoName, savedHistory])
 
   // Scroll to bottom on new messages
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  // Real AI Chat Mutation wired to POST /api/ai/chat
+  // Repository-aware AI Chat Mutation wired to POST /api/ai/chat
   const chatMutation = useMutation({
     mutationFn: (userText: string) => {
-      // Incorporate repository and active file context within the prompt string
-      // preserving the strict Pydantic ChatRequest(prompt: str) schema without extra fields.
-      const contextPrefix = `[Workspace Context: Repository="${repoName || projectId}"${
-        selectedFile ? `, ActiveFile="${selectedFile.path}"` : ''
-      }]\n\n`
+      const recentHistory = messages
+        .filter((m) => m.id !== 'welcome-msg')
+        .slice(-8)
+        .map((m) => ({
+          role: m.sender,
+          content: m.text,
+        }))
 
       return api.sendChatMessage({
-        prompt: `${contextPrefix}${userText}`,
+        prompt: userText,
+        repository_id: projectId || undefined,
+        active_file: selectedFile?.path,
+        mode: 'auto',
+        history: recentHistory,
       })
     },
     onSuccess: (data) => {
+      if (data.modified_files && data.modified_files.length > 0 && projectId) {
+        queryClient.invalidateQueries({ queryKey: ['code-index', projectId] })
+        queryClient.invalidateQueries({ queryKey: ['repository', projectId] })
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -86,6 +127,10 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
           sender: 'assistant',
           text: data.response,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          modeUsed: data.mode_used,
+          accessedFiles: data.accessed_files,
+          modifiedFiles: data.modified_files,
+          toolsUsed: data.tools_used,
         },
       ])
     },
@@ -146,19 +191,20 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
   const suggestionPrompts = [
     {
-      label: 'Analyze Architecture',
+      label: 'Analyze Repository',
       icon: <Layers className="w-3 h-3 text-accent" />,
-      prompt: 'Analyze the architecture, dependencies, and entrypoints of this codebase.',
+      prompt:
+        'Analyze the complete repository architecture, frontend and backend modules, API endpoints, database models, authentication, tests, security/performance risks, and produce a prioritized development plan.',
     },
     {
       label: 'Security & Auth Audit',
       icon: <Shield className="w-3 h-3 text-status-warning" />,
-      prompt: 'Review potential security vulnerabilities, token mechanisms, and sanitization checks.',
+      prompt: 'Audit authentication, authorization, input validation, and security risks across this repository.',
     },
     {
-      label: 'Generate Test Plan',
+      label: 'Review Tests',
       icon: <Sparkles className="w-3 h-3 text-status-success" />,
-      prompt: 'What unit and integration tests should be added to verify edge cases for this project?',
+      prompt: 'Inspect the existing test suite, coverage gaps, and edge cases in this repository.',
     },
   ]
 
@@ -237,6 +283,30 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
 
               <div className="whitespace-pre-wrap font-sans">{msg.text}</div>
 
+              {msg.sender === 'assistant' &&
+                ((msg.accessedFiles && msg.accessedFiles.length > 0) ||
+                  (msg.modifiedFiles && msg.modifiedFiles.length > 0)) && (
+                  <div className="mt-2 pt-2 border-t border-border/60 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {msg.modeUsed && (
+                      <Badge variant="default" size="sm">
+                        {msg.modeUsed === 'code' ? 'CODING' : 'ANALYSIS'}
+                      </Badge>
+                    )}
+                    {msg.accessedFiles && msg.accessedFiles.length > 0 && (
+                      <Badge variant="outline" size="sm">
+                        Read {msg.accessedFiles.length}{' '}
+                        {msg.accessedFiles.length === 1 ? 'file' : 'files'}
+                      </Badge>
+                    )}
+                    {msg.modifiedFiles && msg.modifiedFiles.length > 0 && (
+                      <Badge variant="accent" size="sm">
+                        Modified {msg.modifiedFiles.length}{' '}
+                        {msg.modifiedFiles.length === 1 ? 'file' : 'files'}
+                      </Badge>
+                    )}
+                  </div>
+                )}
+
               {msg.sender === 'assistant' && (
                 <div className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
                   <IconButton
@@ -303,7 +373,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({
             onKeyDown={handleKeyDown}
             placeholder="Ask about architecture, write tasks, or test plans... (Press Enter)"
             rows={2}
-            className="w-full resize-none text-xs rounded-input bg-bg-secondary/50 border border-border p-2.5 pr-10 text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent focus:border-accent"
+            className="w-full resize-none text-xs rounded-input bg-input border border-input-border p-2.5 pr-10 text-text-primary placeholder:text-text-placeholder hover:border-accent/60 focus:outline-none focus:ring-2 focus:ring-accent focus:border-accent transition-colors duration-theme"
           />
           <div className="absolute right-2 bottom-2.5">
             <IconButton

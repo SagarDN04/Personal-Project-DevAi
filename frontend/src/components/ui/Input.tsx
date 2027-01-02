@@ -31,8 +31,8 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
             type={type}
             ref={ref}
             className={cn(
-              'w-full bg-surface text-text-primary text-sm rounded-input border border-border px-3.5 py-2 transition-colors',
-              'placeholder:text-text-muted focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent',
+              'w-full bg-input text-text-primary text-sm rounded-input border border-input-border px-3.5 py-2 transition-colors duration-theme',
+              'placeholder:text-text-placeholder hover:border-accent/60 focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent',
               'disabled:opacity-50 disabled:bg-bg-secondary disabled:cursor-not-allowed',
               leftIcon && 'pl-9',
               rightIcon && 'pr-9',

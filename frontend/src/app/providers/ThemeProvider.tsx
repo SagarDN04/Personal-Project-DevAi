@@ -41,6 +41,8 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({ children }) => {
     } else {
       root.classList.remove('dark')
     }
+    root.style.colorScheme = resolvedTheme
+    root.dataset.theme = resolvedTheme
   }, [resolvedTheme])
 
   return <>{children}</>

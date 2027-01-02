@@ -1,7 +1,22 @@
 """Data models and validation schemas for AI interactions and health endpoints."""
 
-from typing import Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
+
+
+class ChatHistoryMessage(BaseModel):
+    """Single prior conversation turn for multi-turn workspace context."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ToolExecutionTrace(BaseModel):
+    """Structured audit summary of a workspace tool invocation."""
+
+    tool: str
+    ok: bool
+    detail: Optional[str] = None
 
 
 class ChatRequest(BaseModel):
@@ -11,6 +26,26 @@ class ChatRequest(BaseModel):
         ...,
         description="User prompt or instruction for the AI model.",
         examples=["Explain what DevPilot AI is."],
+    )
+    repository_id: Optional[str] = Field(
+        default=None,
+        description="Active repository workspace UUID for repository-aware inspection and tool execution.",
+    )
+    active_file: Optional[str] = Field(
+        default=None,
+        description="Optional workspace-relative path of the file currently open in the editor.",
+    )
+    mode: Literal["auto", "analyze", "code"] = Field(
+        default="auto",
+        description="Execution mode: 'auto' classifies intent, 'analyze' enforces read-only tools, 'code' enables file edits/tests.",
+    )
+    history: List[ChatHistoryMessage] = Field(
+        default_factory=list,
+        description="Optional recent conversation turns.",
+    )
+    confirm_destructive: bool = Field(
+        default=False,
+        description="Explicit user confirmation for destructive file operations such as delete_file.",
     )
 
     @field_validator("prompt")
@@ -45,6 +80,26 @@ class ChatResponse(BaseModel):
         default=None,
         description="The LLM model identifier used to generate the response.",
         examples=["openai/gpt-oss-120b"],
+    )
+    repository_id: Optional[str] = Field(
+        default=None,
+        description="Active repository workspace UUID if repository-aware execution ran.",
+    )
+    mode_used: Optional[str] = Field(
+        default=None,
+        description="Mode applied for the request ('analyze' or 'code').",
+    )
+    accessed_files: List[str] = Field(
+        default_factory=list,
+        description="Workspace-relative file paths actually read/inspected during this turn.",
+    )
+    modified_files: List[str] = Field(
+        default_factory=list,
+        description="Workspace-relative file paths created, edited, or deleted during this turn.",
+    )
+    tools_used: List[ToolExecutionTrace] = Field(
+        default_factory=list,
+        description="Audit list of workspace tools invoked during this turn.",
     )
 
     model_config = {

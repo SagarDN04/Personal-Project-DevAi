@@ -27,12 +27,16 @@ class TestFramework(str, Enum):
     __test__ = False
 
     PYTEST = "pytest"
+    DJANGO = "django"
     UNITTEST = "unittest"
     NPM_TEST = "npm_test"
     JEST = "jest"
     VITEST = "vitest"
     MAVEN = "maven"
     GRADLE = "gradle"
+    GO_TEST = "go_test"
+    DOTNET_TEST = "dotnet_test"
+    PHPUNIT = "phpunit"
     UNKNOWN = "unknown"
 
 

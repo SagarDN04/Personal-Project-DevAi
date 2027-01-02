@@ -71,6 +71,8 @@ class CodeGenerationAgent:
         self.settings = settings or get_settings()
         self.llm_service = llm_service or get_llm_service()
         self.last_error: Optional[str] = None
+        self.last_outcome: Optional[str] = None
+        self.no_changes_reason: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Public interface
@@ -82,6 +84,7 @@ class CodeGenerationAgent:
         repo_context: RepositoryContext,
         workspace_path: str,
         indexed_file_contents: Optional[dict] = None,
+        retry_feedback: Optional[str] = None,
     ) -> List[CodeChange]:
         """Generate code changes for a single planned task (delegates to generate_task_changes)."""
         return self.generate_task_changes(
@@ -89,6 +92,7 @@ class CodeGenerationAgent:
             repo_context=repo_context,
             workspace_path=workspace_path,
             indexed_file_contents=indexed_file_contents,
+            retry_feedback=retry_feedback,
         )
 
     def generate_task_changes(
@@ -97,6 +101,7 @@ class CodeGenerationAgent:
         repo_context: RepositoryContext,
         workspace_path: str,
         indexed_file_contents: Optional[dict] = None,
+        retry_feedback: Optional[str] = None,
     ) -> List[CodeChange]:
         """Generate code changes for a single planned task.
 
@@ -111,6 +116,8 @@ class CodeGenerationAgent:
             List of CodeChange objects (may be empty on graceful failure).
         """
         self.last_error = None
+        self.last_outcome = None
+        self.no_changes_reason = None
         logger.info(
             "CodeGenerationAgent: generating changes for task %s ('%s').",
             task.task_id,
@@ -128,6 +135,7 @@ class CodeGenerationAgent:
             repo_context=repo_context,
             file_contexts=file_contexts,
             target_statuses=target_statuses,
+            retry_feedback=retry_feedback,
         )
 
         # Enforce prompt size limit safely
@@ -141,17 +149,35 @@ class CodeGenerationAgent:
                 temperature=0.2,
                 max_tokens=4096,
             )
+            if raw_response is None or not str(raw_response).strip():
+                self.last_outcome = "EMPTY_LLM_RESPONSE"
+                self.last_error = f"Empty LLM response returned for task {task.task_id}."
+                return []
+
             changes = self._parse_llm_response(raw_response, task.task_id)
-            if not changes:
-                self.last_error = "LLM returned zero actionable changes."
+            if changes:
+                self.last_outcome = "CHANGES"
+            elif self.last_outcome == "NO_CHANGES_REQUIRED":
+                self.last_error = None
+            else:
+                self.last_outcome = "NO_ACTIONABLE_PATCH"
+                self.last_error = "Implementation task produced zero actionable code patches."
             logger.info(
-                "CodeGenerationAgent: parsed %d change(s) for task %s.",
+                "CodeGenerationAgent: parsed %d change(s) for task %s (outcome=%s).",
                 len(changes),
                 task.task_id,
+                self.last_outcome,
             )
             return changes
 
+        except CodeGenerationError as exc:
+            self.last_outcome = "MALFORMED_LLM_RESPONSE"
+            self.last_error = f"Malformed LLM response: {exc}"
+            logger.error("CodeGenerationAgent: malformed output for task %s: %s", task.task_id, exc)
+            return self._fallback_change(task, str(exc))
+
         except LLMServiceException as exc:
+            self.last_outcome = "LLM_ERROR"
             self.last_error = f"LLM service failure: {exc}"
             logger.error(
                 "CodeGenerationAgent: LLM error for task %s: %s", task.task_id, exc
@@ -159,6 +185,7 @@ class CodeGenerationAgent:
             return self._fallback_change(task, str(exc))
 
         except Exception as exc:
+            self.last_outcome = "LLM_ERROR"
             self.last_error = f"Generation error: {exc}"
             logger.exception(
                 "CodeGenerationAgent: unexpected error for task %s: %s",
@@ -185,6 +212,8 @@ class CodeGenerationAgent:
             '  "explanation": string,\n'
             '  "expected_result": string,\n'
             '  "validation_notes": [string]\n\n'
+            "If workspace inspection proves the requirement is already satisfied and no changes are needed, "
+            'output ONLY: [{"no_changes_required": true, "reason": "<verified reason>"}].\n'
             "Rules:\n"
             "- Only use MODIFY on files explicitly marked [EXISTS] in Target Files Status, using exact lines from Existing File Contents.\n"
             "- Never emit MODIFY or DELETE for files marked [DOES NOT EXIST - use CREATE if creation is intended].\n"
@@ -202,6 +231,7 @@ class CodeGenerationAgent:
         repo_context: RepositoryContext,
         file_contexts: List[Tuple[str, str]],
         target_statuses: Optional[List[TargetFileStatus]] = None,
+        retry_feedback: Optional[str] = None,
     ) -> str:
         sections: List[str] = []
 
@@ -245,6 +275,11 @@ class CodeGenerationAgent:
             for rel_path, content in file_contexts:
                 ctx_block += f"\n### {rel_path} [EXISTS]\n```\n{content}\n```\n"
             sections.append(ctx_block)
+
+        if retry_feedback:
+            sections.append(
+                f"## Previous Attempt Feedback (FIX THIS ON RETRY)\n{retry_feedback}"
+            )
 
         sections.append(
             "## Instructions\n"
@@ -496,6 +531,12 @@ class CodeGenerationAgent:
         for idx, item in enumerate(raw_list):
             if not isinstance(item, dict):
                 logger.warning("Skipping non-dict item at index %d for task %s.", idx, task_id)
+                continue
+            if item.get("no_changes_required") is True:
+                self.last_outcome = "NO_CHANGES_REQUIRED"
+                self.no_changes_reason = str(
+                    item.get("reason") or item.get("explanation") or "Verified that no code changes are required."
+                )
                 continue
             try:
                 raw_type = str(item.get("change_type") or "MODIFY").strip().upper()

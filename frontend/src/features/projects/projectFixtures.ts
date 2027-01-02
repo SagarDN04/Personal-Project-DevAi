@@ -1,5 +1,5 @@
 import { api } from '@/services/apiClient'
-import type { RepositoryAnalysisResponse } from '@/types/api'
+import type { FolderImportFile, RepositoryAnalysisResponse } from '@/types/api'
 
 export interface ProjectCardItem {
   id: string
@@ -12,39 +12,6 @@ export interface ProjectCardItem {
   fileCount?: number
   isDemo?: boolean
 }
-
-export const DEMO_PROJECTS: ProjectCardItem[] = [
-  {
-    id: 'demo-auth-service',
-    name: 'micro-auth-service',
-    description: 'FastAPI authentication & token lifecycle service with JWT and Redis blacklist.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: '12 mins ago',
-    status: 'active',
-    isDemo: true,
-  },
-  {
-    id: 'demo-ecommerce-api',
-    name: 'ecommerce-cart-engine',
-    description: 'High-throughput inventory and shopping cart state machine with AST indexing.',
-    languages: ['TypeScript', 'Python'],
-    frameworks: ['Node.js', 'Express', 'Jest'],
-    updatedAt: '2 hours ago',
-    status: 'indexed',
-    isDemo: true,
-  },
-  {
-    id: 'demo-analytics-worker',
-    name: 'event-stream-analyzer',
-    description: 'Batch event processor with circular dependency analysis & quality gate checks.',
-    languages: ['Python'],
-    frameworks: ['FastAPI', 'Pytest'],
-    updatedAt: 'Yesterday',
-    status: 'completed',
-    isDemo: true,
-  },
-]
 
 function formatUploadedTime(timestamp?: string): string {
   if (!timestamp) return 'Just uploaded'
@@ -83,11 +50,10 @@ export function mapRepositoryToProjectCard(repo: RepositoryAnalysisResponse): Pr
   }
 }
 
-export function mergeUploadedAndDemoProjects(
+export function mapRepositoriesToProjectCards(
   uploadedRepos: RepositoryAnalysisResponse[] | undefined,
 ): ProjectCardItem[] {
-  const realCards = (uploadedRepos || []).map(mapRepositoryToProjectCard)
-  return [...realCards, ...DEMO_PROJECTS]
+  return (uploadedRepos || []).map(mapRepositoryToProjectCard)
 }
 
 export interface IngestResult {
@@ -96,8 +62,9 @@ export interface IngestResult {
   indexError?: string
 }
 
-export async function ingestAndIndexRepository(file: File): Promise<IngestResult> {
-  const repository = await api.uploadRepository(file)
+async function indexAnalyzedRepository(
+  repository: RepositoryAnalysisResponse
+): Promise<IngestResult> {
   try {
     await api.generateCodeIndex(repository.repository_id)
     return { repository, indexedOk: true }
@@ -106,4 +73,30 @@ export async function ingestAndIndexRepository(file: File): Promise<IngestResult
       err?.response?.data?.detail || err?.message || 'AST index generation deferred.'
     return { repository, indexedOk: false, indexError }
   }
+}
+
+export async function ingestAndIndexRepository(file: File): Promise<IngestResult> {
+  const repository = await api.uploadRepository(file)
+  return indexAnalyzedRepository(repository)
+}
+
+export async function ingestAndIndexFolder(
+  folderName: string,
+  files: FolderImportFile[],
+  onProgress?: (percent: number) => void,
+  skippedIgnoredCount = 0,
+  options?: {
+    targetDirectory?: string
+    projectType?: string
+    initialRequirements?: string
+  }
+): Promise<IngestResult> {
+  const repository = await api.importFolder(
+    folderName,
+    files,
+    onProgress,
+    skippedIgnoredCount,
+    options
+  )
+  return indexAnalyzedRepository(repository)
 }

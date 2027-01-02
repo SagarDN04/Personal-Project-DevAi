@@ -42,6 +42,18 @@ class PlanningRequest(BaseModel):
             ]
         ],
     )
+    selected_stack: Optional[str] = Field(
+        default=None,
+        description="Optional explicit stack template ID chosen/confirmed by user (e.g., react_fastapi, python_fastapi, go_service).",
+    )
+    clarification_answers: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional answers resolving requirement ambiguities before plan generation.",
+    )
+    skip_clarification: bool = Field(
+        default=True,
+        description="If False and ambiguities remain on a greenfield project, surface clarification questions.",
+    )
 
     @field_validator("request")
     @classmethod
@@ -113,8 +125,12 @@ class PlannedTask(BaseModel):
     description: str = Field(..., description="Detailed technical description of the task.")
     assigned_agent: str = Field(
         ...,
-        description="Designated agent role (e.g., 'Code Analyst', 'Planning Agent', 'Task Router', 'Risk Analyzer', 'Developer Agent', 'Testing Agent', 'Supervisor').",
+        description="Designated agent role (e.g., 'Code Analyst', 'Planning Agent', 'Task Router', 'Risk Analyzer', 'Documentation Agent', 'Developer Agent', 'Testing Agent', 'Code Review Agent', 'Supervisor').",
         examples=["Developer Agent"],
+    )
+    task_type: Optional[str] = Field(
+        default=None,
+        description="Task execution category: ANALYSIS | DOCUMENTATION | PLANNING | IMPLEMENTATION | TESTING | VALIDATION.",
     )
     priority: str = Field(
         default="MEDIUM",
@@ -193,6 +209,40 @@ class ExecutionPlanResponse(BaseModel):
     created_at: str = Field(..., description="ISO 8601 creation timestamp.")
     approved_at: Optional[str] = Field(None, description="ISO 8601 approval timestamp if approved.")
     approval_notes: Optional[str] = Field(None, description="User notes recorded during approval.")
+    requirements_profile: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Structured requirements breakdown extracted for greenfield/feature workflows.",
+    )
+    architecture_plan: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Generated architecture blueprint (directories, file responsibilities, dependencies).",
+    )
+    clarification_questions: List[str] = Field(
+        default_factory=list,
+        description="Optional follow-up clarification prompts when requirements contain ambiguities.",
+    )
+
+
+class RequirementsAnalyzeResponse(BaseModel):
+    """Structured analysis & clarification questions returned before planning a new project."""
+
+    repository_id: str
+    is_empty_project: bool = False
+    category: str
+    complexity: str
+    frontend_stack: Optional[str] = None
+    backend_stack: Optional[str] = None
+    database: Optional[str] = None
+    orm: Optional[str] = None
+    auth_required: bool = False
+    auth_mechanism: Optional[str] = None
+    entities: List[str] = Field(default_factory=list)
+    api_features: List[str] = Field(default_factory=list)
+    testing_framework: str = "pytest"
+    template_id: str = "python_fastapi"
+    clarification_needed: bool = False
+    clarification_questions: List[str] = Field(default_factory=list)
+    architecture_plan: Dict[str, Any] = Field(default_factory=dict)
 
 
 class PlanApprovalResponse(BaseModel):

@@ -12,12 +12,14 @@ from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes.ai_routes import router as ai_router
+from app.api.routes.auth_routes import router as auth_router
 from app.api.routes.repository_routes import router as repository_router
 from app.api.routes.code_intelligence_routes import router as code_intelligence_router
 from app.api.routes.planning_routes import router as planning_router
 from app.api.routes.execution_routes import router as execution_router
 from app.api.routes.validation_routes import router as validation_router
 from app.core.config import get_settings
+from app.core.database import get_engine_and_sessionmaker
 from app.schemas.ai_schema import HealthResponse
 
 # Configure root logger
@@ -37,6 +39,7 @@ async def lifespan(app: FastAPI):
     logger.info("Groq Model: %s", settings.GROQ_MODEL)
     logger.info("Groq API configured: %s", settings.is_groq_configured)
     logger.info("Allowed CORS origins: %s", settings.ALLOWED_ORIGINS)
+    get_engine_and_sessionmaker(settings)
     yield
     logger.info("Shutting down %s...", settings.PROJECT_NAME)
 
@@ -61,6 +64,7 @@ app.add_middleware(
 )
 
 # Register API routers
+app.include_router(auth_router)
 app.include_router(ai_router)
 app.include_router(repository_router)
 app.include_router(code_intelligence_router)

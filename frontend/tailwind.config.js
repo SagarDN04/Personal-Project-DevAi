@@ -16,10 +16,21 @@ export default {
           DEFAULT: "var(--color-surface)",
           elevated: "var(--color-surface-elevated)",
         },
+        input: {
+          DEFAULT: "var(--color-input)",
+          border: "var(--color-input-border)",
+        },
+        dropdown: {
+          DEFAULT: "var(--color-dropdown)",
+        },
+        hover: {
+          DEFAULT: "var(--color-hover)",
+        },
         text: {
           primary: "var(--color-text-primary)",
           secondary: "var(--color-text-secondary)",
           muted: "var(--color-text-muted)",
+          placeholder: "var(--color-placeholder)",
         },
         border: {
           DEFAULT: "var(--color-border)",

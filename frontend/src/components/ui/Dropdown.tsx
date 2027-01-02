@@ -54,8 +54,12 @@ export const Dropdown: React.FC<DropdownProps> = ({
 
       {isOpen && (
         <div
+          style={{
+            backgroundColor: 'var(--color-dropdown)',
+            borderColor: 'var(--color-input-border)',
+          }}
           className={cn(
-            'absolute z-50 mt-1.5 min-w-[180px] rounded-card bg-surface border border-border shadow-overlay py-1.5 animate-in fade-in zoom-in-95 duration-100',
+            'devpilot-dropdown-menu absolute z-50 mt-1.5 min-w-[180px] rounded-card bg-dropdown border border-input-border shadow-overlay py-1.5 animate-in fade-in zoom-in-95 duration-100',
             align === 'right' ? 'right-0' : 'left-0'
           )}
         >
@@ -70,10 +74,10 @@ export const Dropdown: React.FC<DropdownProps> = ({
                 }
               }}
               className={cn(
-                'w-full flex items-center px-3.5 py-2 text-xs text-left transition-colors font-medium',
+                'devpilot-dropdown-option w-full flex items-center px-3.5 py-2 text-xs text-left transition-colors font-medium',
                 item.danger
                   ? 'text-status-error hover:bg-status-error/10'
-                  : 'text-text-primary hover:bg-bg-secondary hover:text-accent',
+                  : 'text-text-primary hover:bg-hover hover:text-accent',
                 item.disabled && 'opacity-50 cursor-not-allowed pointer-events-none'
               )}
             >

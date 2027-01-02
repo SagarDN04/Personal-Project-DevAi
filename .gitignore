@@ -30,11 +30,21 @@ env/
 
 # Environment Variables & Secrets (CRITICAL)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+.devpilot_auth_secret
 *.secret
 *.pem
 *.key
+
+# Runtime Database & Local State
+data/
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # IDEs & Editors
 .vscode/

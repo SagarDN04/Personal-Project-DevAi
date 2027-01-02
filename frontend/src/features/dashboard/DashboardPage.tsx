@@ -2,65 +2,39 @@ import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   FolderGit2,
-  Plus,
   CheckCircle2,
   Clock,
   ArrowRight,
-  Upload,
   Code2,
   ShieldCheck,
+  Upload,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { Badge } from '@/components/ui/Badge'
-import { Modal } from '@/components/ui/Modal'
-import { useToast } from '@/components/ui/Toast'
+import { EmptyState } from '@/components/ui/EmptyState'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { api } from '@/services/apiClient'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import {
-  ingestAndIndexRepository,
-  mergeUploadedAndDemoProjects,
-} from '@/features/projects/projectFixtures'
+import { useQuery } from '@tanstack/react-query'
+import { mapRepositoriesToProjectCards } from '@/features/projects/projectFixtures'
+import { IngestRepositoryModal } from '@/features/projects/IngestRepositoryModal'
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
-  const { addToast } = useToast()
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false)
-  const [selectedFile, setSelectedFile] = useState<File | null>(null)
 
   // Fetch uploaded repositories persisted in backend workspace
-  const { data: uploadedRepos } = useQuery({
+  const {
+    data: uploadedRepos,
+    isLoading,
+    isError,
+    refetch,
+  } = useQuery({
     queryKey: ['repositories'],
     queryFn: api.listRepositories,
   })
 
-  const projects = mergeUploadedAndDemoProjects(uploadedRepos)
-
-  // Upload mutation: ingest repository ZIP then generate AST code index
-  const uploadMutation = useMutation({
-    mutationFn: (file: File) => ingestAndIndexRepository(file),
-    onSuccess: ({ repository, indexedOk, indexError }) => {
-      queryClient.invalidateQueries({ queryKey: ['repositories'] })
-      addToast({
-        title: indexedOk ? 'Repository Ingested & AST Indexed' : 'Repository Uploaded',
-        message: indexedOk
-          ? `Analyzed and indexed ${repository.file_count} files for ${repository.repository_name || repository.name || 'repository'}.`
-          : `Analyzed ${repository.file_count} files (${indexError}).`,
-        type: indexedOk ? 'success' : 'warning',
-      })
-      setIsUploadModalOpen(false)
-      setSelectedFile(null)
-      navigate(`/projects/${repository.repository_id}/workspace`)
-    },
-    onError: (err: any) => {
-      addToast({
-        title: 'Upload Failed',
-        message: err.response?.data?.detail || 'Could not analyze repository archive.',
-        type: 'error',
-      })
-    },
-  })
+  const projects = mapRepositoriesToProjectCards(uploadedRepos)
 
   const recentActivities = [
     {
@@ -120,9 +94,9 @@ export const DashboardPage: React.FC = () => {
             variant="primary"
             size="sm"
             onClick={() => setIsUploadModalOpen(true)}
-            leftIcon={<Plus className="w-4 h-4" />}
+            leftIcon={<Upload className="w-4 h-4" />}
           >
-            New Project
+            Ingest Repository
           </Button>
         </div>
       </div>
@@ -147,60 +121,94 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="space-y-3">
-            {projects.slice(0, 6).map((proj) => (
-              <Card
-                key={proj.id}
-                interactive
-                onClick={() => navigate(`/projects/${proj.id}/workspace`)}
-                className="group"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex items-center space-x-2">
-                      <span className="font-heading font-semibold text-sm text-text-primary group-hover:text-accent transition-colors">
-                        {proj.name}
-                      </span>
-                      <Badge
-                        variant={
-                          proj.status === 'active'
-                            ? 'accent'
-                            : proj.status === 'completed'
-                            ? 'success'
-                            : 'default'
-                        }
-                        size="sm"
-                      >
-                        {proj.status}
-                      </Badge>
-                      {proj.isDemo && (
-                        <Badge variant="outline" size="sm">
-                          Demo
-                        </Badge>
-                      )}
-                    </div>
-                    <p className="text-xs text-text-secondary line-clamp-1">
-                      {proj.description}
-                    </p>
-                    <div className="flex items-center space-x-2 pt-1 text-[11px] text-text-muted">
-                      <span>Updated {proj.updatedAt}</span>
-                      <span>•</span>
-                      <span>{proj.languages.join(', ')}</span>
-                      <span>•</span>
-                      <span>{proj.frameworks.join(', ')}</span>
-                    </div>
-                  </div>
-
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    className="shrink-0 group-hover:border-accent/40"
-                    rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
-                  >
-                    Open Workspace
+            {isLoading ? (
+              <div className="space-y-3">
+                {[0, 1, 2].map((idx) => (
+                  <Card key={idx} className="space-y-2">
+                    <Skeleton className="h-4 w-1/3 rounded" />
+                    <Skeleton className="h-3 w-2/3 rounded" />
+                    <Skeleton className="h-3 w-1/4 rounded" />
+                  </Card>
+                ))}
+              </div>
+            ) : isError ? (
+              <EmptyState
+                icon={<FolderGit2 className="w-6 h-6" />}
+                title="Could not load projects"
+                description="Ensure the DevPilot AI backend is running and try refreshing."
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => refetch()}>
+                    Retry
                   </Button>
-                </div>
-              </Card>
-            ))}
+                }
+              />
+            ) : projects.length === 0 ? (
+              <EmptyState
+                icon={<FolderGit2 className="w-6 h-6" />}
+                title="No projects yet"
+                description="Upload a ZIP archive or open a local folder to initialize your first workspace."
+                action={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => setIsUploadModalOpen(true)}
+                    leftIcon={<Upload className="w-4 h-4" />}
+                  >
+                    Ingest Repository
+                  </Button>
+                }
+              />
+            ) : (
+              projects.slice(0, 6).map((proj) => (
+                <Card
+                  key={proj.id}
+                  interactive
+                  onClick={() => navigate(`/projects/${proj.id}/workspace`)}
+                  className="group"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center space-x-2">
+                        <span className="font-heading font-semibold text-sm text-text-primary group-hover:text-accent transition-colors">
+                          {proj.name}
+                        </span>
+                        <Badge
+                          variant={
+                            proj.status === 'active'
+                              ? 'accent'
+                              : proj.status === 'completed'
+                              ? 'success'
+                              : 'default'
+                          }
+                          size="sm"
+                        >
+                          {proj.status}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-text-secondary line-clamp-1">
+                        {proj.description}
+                      </p>
+                      <div className="flex items-center space-x-2 pt-1 text-[11px] text-text-muted">
+                        <span>Updated {proj.updatedAt}</span>
+                        <span>•</span>
+                        <span>{proj.languages.join(', ')}</span>
+                        <span>•</span>
+                        <span>{proj.frameworks.join(', ')}</span>
+                      </div>
+                    </div>
+
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0 group-hover:border-accent/40"
+                      rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
+                    >
+                      Open Workspace
+                    </Button>
+                  </div>
+                </Card>
+              ))
+            )}
           </div>
         </div>
 
@@ -234,61 +242,13 @@ export const DashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Upload Repository Modal */}
-      <Modal
+      {/* Ingest Repository Modal (Upload ZIP or Open Local Folder) */}
+      <IngestRepositoryModal
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
         title="Ingest New Repository"
-        description="Upload a ZIP archive to safely unpack, scan for AST symbols, and initialize DevPilot AI."
-      >
-        <div className="space-y-4 py-2">
-          <div
-            className="border-2 border-dashed border-border hover:border-accent/60 rounded-card p-6 flex flex-col items-center justify-center text-center cursor-pointer bg-bg-secondary/30 transition-colors"
-            onClick={() => document.getElementById('repo-file-input')?.click()}
-          >
-            <Upload className="w-8 h-8 text-accent mb-2" />
-            <span className="text-xs font-semibold text-text-primary">
-              {selectedFile ? selectedFile.name : 'Choose repository ZIP file'}
-            </span>
-            <span className="text-[11px] text-text-muted mt-1">
-              {selectedFile
-                ? `${(selectedFile.size / (1024 * 1024)).toFixed(2)} MB`
-                : 'Max upload size 50 MB (Zip Slip protected)'}
-            </span>
-            <input
-              id="repo-file-input"
-              type="file"
-              accept=".zip"
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files?.[0]) setSelectedFile(e.target.files[0])
-              }}
-            />
-          </div>
-
-          <div className="flex items-center justify-end space-x-2.5 pt-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setIsUploadModalOpen(false)}
-              disabled={uploadMutation.isPending}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!selectedFile || uploadMutation.isPending}
-              isLoading={uploadMutation.isPending}
-              onClick={() => {
-                if (selectedFile) uploadMutation.mutate(selectedFile)
-              }}
-            >
-              Analyze & Open
-            </Button>
-          </div>
-        </div>
-      </Modal>
+        description="Upload a ZIP archive or open a local project folder to scan for AST symbols and initialize DevPilot AI."
+      />
     </div>
   )
 }

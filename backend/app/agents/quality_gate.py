@@ -91,6 +91,19 @@ class QualityGate:
             )
             return QualityGateDecision.FAILED
 
+        # Rule 2b: Pytest exit code 5 specifically means 0 tests were collected (not a failure) -> INCOMPLETE
+        if (
+            framework == TestFramework.PYTEST
+            and exit_code == 5
+            and parsed.passed == 0
+            and parsed.failed == 0
+            and parsed.errors == 0
+        ):
+            logger.info(
+                "QualityGate: decision=INCOMPLETE (pytest collected 0 tests, exit_code=5)."
+            )
+            return QualityGateDecision.INCOMPLETE
+
         # Rule 3: Confirmed failure — non-zero exit code or any parsed failures/errors → FAILED
         # Security invariant: Never hide a confirmed test failure even if output parsing was incomplete.
         if (exit_code is not None and exit_code != 0) or parsed.failed > 0 or parsed.errors > 0:

@@ -180,6 +180,67 @@ class LLMService:
             logger.exception("Unexpected error in LLMService: %s", exc)
             raise LLMServiceException(f"An unexpected error occurred during AI processing: {str(exc)}", status_code=500) from exc
 
+    def generate_chat_completion(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: str = "auto",
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+    ) -> Any:
+        """Send multi-turn chat messages (with optional OpenAI-compatible tools) to Groq."""
+        target_model = model or self._settings.GROQ_MODEL
+        kwargs: Dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = tool_choice
+
+        try:
+            logger.info(
+                "Dispatching chat completion with %d messages (tools=%d, model=%s).",
+                len(messages),
+                len(tools or []),
+                target_model,
+            )
+            response = self.client.chat.completions.create(**kwargs)
+            if not response.choices:
+                raise LLMServiceException("Groq API returned an empty choice set.", status_code=502)
+            return response.choices[0].message
+
+        except AuthenticationError as exc:
+            raise LLMAuthenticationError(
+                "Groq API authentication failed. Please verify GROQ_API_KEY in backend/.env"
+            ) from exc
+        except RateLimitError as exc:
+            raise LLMRateLimitError(
+                "Groq API rate limit exceeded. Please wait a moment before trying again."
+            ) from exc
+        except APIConnectionError as exc:
+            raise LLMConnectionError(
+                "Failed to reach Groq API network endpoints. Check your internet connection."
+            ) from exc
+        except APIStatusError as exc:
+            raise LLMServiceException(
+                f"Groq API returned an error ({exc.status_code}): {exc.message}",
+                status_code=502,
+            ) from exc
+        except GroqError as exc:
+            raise LLMServiceException(f"Groq SDK error: {str(exc)}", status_code=500) from exc
+        except LLMServiceException:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected error in generate_chat_completion: %s", exc)
+            raise LLMServiceException(
+                f"An unexpected error occurred during AI processing: {str(exc)}", status_code=500
+            ) from exc
+
     def test_connection(self) -> Dict[str, Any]:
         """Test Groq API connectivity and list available models.
 

@@ -318,10 +318,21 @@ class TestRunnerAgent:
         validation_id = str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
 
-        # --- Detect framework ---
-        framework, command = self._detector.detect(execution_dir)
+        # --- Detect framework (supports root, wrapped project dir, or monorepo subdirs) ---
+        detect_with_root = getattr(self._detector, "detect_with_root", None)
+        if callable(detect_with_root):
+            framework, command, detected_root = detect_with_root(execution_dir)
+        else:
+            framework, command = self._detector.detect(execution_dir)
+            detected_root = execution_dir
 
         if framework == TestFramework.UNKNOWN:
+            diagnose_fn = getattr(self._detector, "diagnose_unknown", None)
+            unknown_reason = (
+                diagnose_fn(execution_dir)
+                if callable(diagnose_fn)
+                else "No recognised test framework found in execution workspace."
+            )
             record = self._build_record(
                 validation_id=validation_id,
                 repository_id=repository_id,
@@ -331,7 +342,7 @@ class TestRunnerAgent:
                 exit_code=None,
                 timed_out=False,
                 stdout="",
-                stderr="No recognised test framework found in execution workspace.",
+                stderr=unknown_reason,
                 parsed=ParsedTestResult(is_complete=False),
                 decision=QualityGateDecision.INCOMPLETE,
                 execution_status=execution_status,
@@ -361,12 +372,20 @@ class TestRunnerAgent:
 
         try:
             mgr = SandboxManager()
-            result = mgr.run(
-                workspace_path=execution_dir,
-                command=command,
-                framework=framework,
-                execution_id=execution_id,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "workspace_path": execution_dir,
+                "command": command,
+                "framework": framework,
+                "execution_id": execution_id,
+            }
+            try:
+                if detected_root.resolve() != execution_dir.resolve():
+                    run_kwargs["working_subdir"] = (
+                        detected_root.resolve().relative_to(execution_dir.resolve()).as_posix()
+                    )
+            except (OSError, ValueError):
+                pass
+            result = mgr.run(**run_kwargs)
             exit_code = result.exit_code
             timed_out = getattr(result, "timed_out", False) is True
             oom_killed = getattr(result, "oom_killed", False) is True
@@ -597,6 +616,38 @@ class TestRunnerAgent:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as f:
             json.dump(record.model_dump(), f, indent=2, default=str)
+
+        try:
+            from app.core.database import LOCAL_WORKSPACE_USER_ID, get_db_session
+            from app.models.entities import RepositoryRecord, ValidationHistoryRecord
+
+            with get_db_session(self.settings) as session:
+                repo_rec = session.get(RepositoryRecord, record.repository_id)
+                if repo_rec is not None:
+                    existing = session.get(ValidationHistoryRecord, record.validation_id)
+                    parsed = record.parsed_result
+                    if existing is None:
+                        session.add(
+                            ValidationHistoryRecord(
+                                id=record.validation_id,
+                                repository_id=record.repository_id,
+                                execution_id=record.execution_id,
+                                owner_user_id=repo_rec.owner_user_id or LOCAL_WORKSPACE_USER_ID,
+                                decision=record.quality_gate_decision.value,
+                                framework=record.framework.value,
+                                passed=parsed.passed if parsed else 0,
+                                failed=parsed.failed if parsed else 0,
+                                errors=parsed.errors if parsed else 0,
+                                duration_seconds=float(record.duration_seconds or 0.0),
+                                created_at=record.created_at,
+                                completed_at=record.completed_at,
+                            )
+                        )
+                    else:
+                        existing.decision = record.quality_gate_decision.value
+                        existing.completed_at = record.completed_at
+        except Exception as db_exc:
+            logger.debug("Skipping DB validation history persistence: %s", db_exc)
 
     def _persist(self, repository_id: str, record: ValidationRecord) -> None:
         path = self._validation_path(repository_id, record.validation_id)

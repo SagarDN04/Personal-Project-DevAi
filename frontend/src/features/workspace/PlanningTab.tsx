@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   Layers,
   Sparkles,
@@ -7,17 +7,41 @@ import {
   ShieldAlert,
   ArrowRight,
   ListTodo,
+  Compass,
+  HelpCircle,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
 import { Textarea } from '@/components/ui/Textarea'
 import { Input } from '@/components/ui/Input'
+import { Select } from '@/components/ui/Select'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { useToast } from '@/components/ui/Toast'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '@/services/apiClient'
-import { ExecutionPlanResponse } from '@/types/api'
+import { consumeInitialProjectSetup } from '@/features/projects/localDirectoryStore'
+import type {
+  ExecutionPlanResponse,
+  RequirementsAnalyzeResponse,
+} from '@/types/api'
+
+const STACK_OPTIONS = [
+  { id: 'auto', label: 'Auto-detect from requirements' },
+  { id: 'react_fastapi', label: 'React + FastAPI (Full-Stack)' },
+  { id: 'react_typescript', label: 'React + TypeScript (Vite)' },
+  { id: 'nextjs_app', label: 'Next.js + Node.js' },
+  { id: 'vue_vite', label: 'Vue 3 + TypeScript' },
+  { id: 'angular_app', label: 'Angular + TypeScript' },
+  { id: 'python_fastapi', label: 'Python + FastAPI' },
+  { id: 'python_django', label: 'Python + Django' },
+  { id: 'python_flask', label: 'Python + Flask' },
+  { id: 'node_express', label: 'Node.js + Express' },
+  { id: 'java_spring_boot', label: 'Java + Spring Boot' },
+  { id: 'csharp_dotnet', label: 'C# + .NET' },
+  { id: 'go_service', label: 'Go REST Service' },
+  { id: 'php_laravel', label: 'PHP + Laravel' },
+]
 
 interface PlanningTabProps {
   projectId: string
@@ -35,6 +59,46 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   const { addToast } = useToast()
   const [taskPrompt, setTaskPrompt] = useState('')
   const [constraintsText, setConstraintsText] = useState('')
+  const [selectedStack, setSelectedStack] = useState('auto')
+  const [analysisResult, setAnalysisResult] = useState<RequirementsAnalyzeResponse | null>(null)
+  const [clarificationAnswers, setClarificationAnswers] = useState<Record<string, string>>({})
+
+  useEffect(() => {
+    const setup = consumeInitialProjectSetup(projectId)
+    if (setup) {
+      if (setup.requirements) setTaskPrompt(setup.requirements)
+      if (setup.selectedStack) setSelectedStack(setup.selectedStack)
+    }
+  }, [projectId])
+
+  // 0. Analyze Requirements & Architecture
+  const analyzeReqMutation = useMutation({
+    mutationFn: async () => {
+      return api.analyzeRequirements(projectId, taskPrompt.trim(), {
+        selectedStack: selectedStack !== 'auto' ? selectedStack : undefined,
+        clarificationAnswers,
+      })
+    },
+    onSuccess: (res) => {
+      setAnalysisResult(res)
+      addToast({
+        title: res.clarification_needed ? 'Clarification Recommended' : 'Architecture Blueprint Ready',
+        message: res.clarification_needed
+          ? `Detected ${res.clarification_questions.length} architectural question(s) before planning.`
+          : `Analyzed ${res.architecture_plan?.category || res.category} (${
+              res.architecture_plan?.template_id || res.template_id
+            }) with ${res.architecture_plan?.planned_files?.length || 0} planned files.`,
+        type: res.clarification_needed ? 'warning' : 'success',
+      })
+    },
+    onError: (err: any) => {
+      addToast({
+        title: 'Requirements Analysis Failed',
+        message: err.response?.data?.detail || 'Could not analyze project requirements.',
+        type: 'error',
+      })
+    },
+  })
 
   // 1. Plan Generation Mutation: POST /api/planning/{projectId}/plan
   const generatePlanMutation = useMutation({
@@ -44,10 +108,21 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         .map((c) => c.trim())
         .filter(Boolean)
 
-      return api.generatePlan(projectId, taskPrompt.trim(), constraints)
+      return api.generatePlan(projectId, taskPrompt.trim(), constraints, {
+        selectedStack: selectedStack !== 'auto' ? selectedStack : undefined,
+        clarificationAnswers,
+      })
     },
     onSuccess: (plan) => {
       setActivePlan(plan)
+      if (plan.clarification_questions && plan.clarification_questions.length > 0 && !analysisResult) {
+        addToast({
+          title: 'Plan Generated (Clarifications Noted)',
+          message: `Generated ${plan.tasks?.length || 0} tasks; review optional clarification notes below.`,
+          type: 'warning',
+        })
+        return
+      }
       addToast({
         title: 'Plan Generated',
         message: `Supervisor generated plan ${plan.plan_id.slice(0, 8)} with ${
@@ -144,22 +219,53 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
             hint="Provide technical requirements, target behaviors, or bug descriptions."
           />
 
-          <Input
-            label="Technical Constraints (optional)"
-            value={constraintsText}
-            onChange={(e) => setConstraintsText(e.target.value)}
-            placeholder="e.g. Preserve existing endpoints, Use pytest, Non-blocking async"
-            disabled={generatePlanMutation.isPending}
-            hint="Specific engineering constraints or libraries the agent council must adhere to."
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Technical Constraints (optional)"
+              value={constraintsText}
+              onChange={(e) => setConstraintsText(e.target.value)}
+              placeholder="e.g. Preserve existing endpoints, Use pytest, Non-blocking async"
+              disabled={generatePlanMutation.isPending || analyzeReqMutation.isPending}
+              hint="Specific engineering constraints or libraries the agent council must adhere to."
+            />
 
-          <div className="flex justify-end pt-2">
+            <Select
+              id="planning-stack-select"
+              label="Preferred Technology Stack (optional)"
+              value={selectedStack}
+              onChange={setSelectedStack}
+              options={STACK_OPTIONS}
+              disabled={generatePlanMutation.isPending || analyzeReqMutation.isPending}
+              hint="Auto-detects from your prompt or forces a target ecosystem for new projects."
+            />
+          </div>
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="md"
+              isLoading={analyzeReqMutation.isPending}
+              disabled={
+                generatePlanMutation.isPending ||
+                analyzeReqMutation.isPending ||
+                !taskPrompt.trim()
+              }
+              onClick={() => analyzeReqMutation.mutate()}
+              leftIcon={<Compass className="w-4 h-4" />}
+            >
+              Analyze Architecture
+            </Button>
             <Button
               type="submit"
               variant="primary"
               size="md"
               isLoading={generatePlanMutation.isPending}
-              disabled={generatePlanMutation.isPending || !taskPrompt.trim()}
+              disabled={
+                generatePlanMutation.isPending ||
+                analyzeReqMutation.isPending ||
+                !taskPrompt.trim()
+              }
               leftIcon={<Sparkles className="w-4 h-4" />}
             >
               Generate Execution Plan
@@ -167,6 +273,133 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
           </div>
         </form>
       </Card>
+
+      {/* Architecture Blueprint & Clarification Panel */}
+      {(analysisResult?.architecture_plan || activePlan?.architecture_plan) &&
+        !generatePlanMutation.isPending && (() => {
+          const arch = analysisResult?.architecture_plan || activePlan?.architecture_plan
+          if (!arch) return null
+          const questions = analysisResult?.clarification_questions || activePlan?.clarification_questions || []
+          const responsibilities = arch.file_responsibilities || {}
+          return (
+            <Card className="p-5 bg-surface border border-border space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
+                <div className="flex items-center space-x-2">
+                  <Compass className="w-4 h-4 text-accent" />
+                  <h4 className="text-sm font-bold text-text-primary">
+                    Generated Architecture Blueprint
+                  </h4>
+                </div>
+                <div className="flex items-center gap-2">
+                  {arch.category && (
+                    <Badge variant="accent" size="sm">
+                      {arch.category}
+                    </Badge>
+                  )}
+                  {arch.complexity && (
+                    <Badge variant="default" size="sm">
+                      {arch.complexity}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="p-2.5 rounded bg-bg-secondary/40 border border-border/60">
+                  <span className="text-[10px] text-text-muted uppercase block">Frontend</span>
+                  <span className="font-mono font-semibold text-text-primary">
+                    {arch.frontend_stack || 'None'}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-bg-secondary/40 border border-border/60">
+                  <span className="text-[10px] text-text-muted uppercase block">Backend</span>
+                  <span className="font-mono font-semibold text-text-primary">
+                    {arch.backend_stack || 'None'}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-bg-secondary/40 border border-border/60">
+                  <span className="text-[10px] text-text-muted uppercase block">Database</span>
+                  <span className="font-mono font-semibold text-text-primary">
+                    {arch.database || 'None'}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-bg-secondary/40 border border-border/60">
+                  <span className="text-[10px] text-text-muted uppercase block">Test Suite</span>
+                  <span className="font-mono font-semibold text-text-primary">
+                    {arch.testing_framework || 'Auto'}
+                  </span>
+                </div>
+              </div>
+
+              {arch.directories && arch.directories.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-text-secondary block">
+                    Planned Directories ({arch.directories.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {arch.directories.map((dir: string) => (
+                      <span
+                        key={dir}
+                        className="px-2 py-0.5 rounded bg-bg-secondary border border-border/70 font-mono text-[11px] text-text-primary"
+                      >
+                        {dir}/
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {arch.planned_files && arch.planned_files.length > 0 && (
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold text-text-secondary block">
+                    Module Responsibilities ({arch.planned_files.length} files)
+                  </span>
+                  <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                    {arch.planned_files.map((filePath: string) => (
+                      <div
+                        key={filePath}
+                        className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded bg-bg-secondary/30 border border-border/40 text-[11px]"
+                      >
+                        <span className="font-mono text-text-primary truncate">{filePath}</span>
+                        <span className="text-text-muted truncate">
+                          {responsibilities[filePath] || 'Generated module'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {questions.length > 0 && (
+                <div className="p-3 rounded-card bg-status-warning/10 border border-status-warning/30 space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-status-warning">
+                    <HelpCircle className="w-4 h-4 shrink-0" />
+                    <span>Optional Architectural Clarifications</span>
+                  </div>
+                  {questions.map((questionText: string, qIdx: number) => {
+                    const key = `clarification_${qIdx + 1}`
+                    return (
+                      <div key={key} className="space-y-1">
+                        <p className="text-xs text-text-primary">{questionText}</p>
+                        <Input
+                          placeholder="Provide clarification preference (optional)..."
+                          value={clarificationAnswers[key] || ''}
+                          onChange={(e) =>
+                            setClarificationAnswers((prev) => ({
+                              ...prev,
+                              [key]: e.target.value,
+                            }))
+                          }
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </Card>
+          )
+        })()}
 
       {/* Loading Indicator */}
       {generatePlanMutation.isPending && (

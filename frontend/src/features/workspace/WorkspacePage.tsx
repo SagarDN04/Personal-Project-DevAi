@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft,
   PanelLeftClose,
@@ -33,9 +33,15 @@ import {
 } from '@/types/api'
 
 export const WorkspacePage: React.FC = () => {
-  const { projectId = 'demo-auth-service' } = useParams()
+  const { projectId = '' } = useParams()
+  const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const isDemo = projectId.startsWith('demo-')
+  const isDemo = false
+  const requestedTab = searchParams.get('tab')
+  const initialCenterTab =
+    requestedTab === 'planning' || requestedTab === 'execution' || requestedTab === 'editor'
+      ? requestedTab
+      : 'editor'
 
   // Panel toggles
   const [leftOpen, setLeftOpen] = useState(true)
@@ -45,7 +51,7 @@ export const WorkspacePage: React.FC = () => {
   const [mobileView, setMobileView] = useState<'files' | 'main' | 'assistant'>('main')
 
   // Center Tab State: 'editor' | 'planning' | 'execution'
-  const [activeCenterTab, setActiveCenterTab] = useState('editor')
+  const [activeCenterTab, setActiveCenterTab] = useState(initialCenterTab)
 
   // Lifted Workflow States (preserved across tab switches; reset cleanly on projectId change)
   const [activePlan, setActivePlan] = useState<ExecutionPlanResponse | null>(null)
@@ -65,14 +71,18 @@ export const WorkspacePage: React.FC = () => {
 
   useEffect(() => {
     const nextDemoFile = isDemo ? DEMO_WORKSPACE_FILES[0].children?.[0] || null : null
+    const nextTab =
+      requestedTab === 'planning' || requestedTab === 'execution' || requestedTab === 'editor'
+        ? requestedTab
+        : 'editor'
     setActivePlan(null)
     setCurrentExecution(null)
     setCurrentValidation(null)
     setRollbackInfo(null)
-    setActiveCenterTab('editor')
+    setActiveCenterTab(nextTab)
     setSelectedFile(nextDemoFile)
     setOpenFiles(nextDemoFile ? [nextDemoFile] : [])
-  }, [projectId, isDemo])
+  }, [projectId, isDemo, requestedTab])
 
   const handleSetActivePlan = (nextPlan: ExecutionPlanResponse | null) => {
     if (nextPlan?.plan_id !== activePlan?.plan_id) {
@@ -94,6 +104,28 @@ export const WorkspacePage: React.FC = () => {
     enabled: !isDemo,
     retry: false,
   })
+
+  const {
+    data: indexData,
+    isFetching: isIndexFetching,
+  } = useQuery({
+    queryKey: ['code-index', projectId],
+    queryFn: () => api.getCodeIndex(projectId),
+    enabled: !isDemo && Boolean(repoData?.repository_id),
+    retry: false,
+  })
+
+  const { data: selectedFileData } = useQuery({
+    queryKey: ['repository-file', projectId, selectedFile?.path],
+    queryFn: () => api.getRepositoryFile(projectId, selectedFile!.path),
+    enabled: !isDemo && Boolean(projectId && selectedFile?.path),
+    retry: false,
+  })
+
+  const hydratedSelectedFile =
+    selectedFile && selectedFileData?.file_path === selectedFile.path
+      ? { ...selectedFile, content: selectedFileData.content }
+      : selectedFile
 
   const repoName = repoData?.repository_name || (isDemo ? projectId : 'Repository Workspace')
 
@@ -152,6 +184,11 @@ export const WorkspacePage: React.FC = () => {
           <span className="font-heading text-xs font-bold text-text-primary truncate max-w-[200px]">
             {repoName}
           </span>
+          {indexData && (
+            <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-bg-secondary border border-border/70 text-[10px] font-mono text-text-secondary">
+              {isIndexFetching ? 'Indexing...' : `Indexed (${indexData.total_files_indexed})`}
+            </span>
+          )}
         </div>
 
         {/* Center Panel Navigation Tabs */}
@@ -230,6 +267,7 @@ export const WorkspacePage: React.FC = () => {
           )}
         >
           <FileExplorer
+            key={projectId}
             projectId={projectId}
             selectedFile={selectedFile}
             onSelectFile={handleSelectFile}
@@ -309,10 +347,11 @@ export const WorkspacePage: React.FC = () => {
               </div>
             ) : (
               <>
-                {activeCenterTab === 'editor' && <CodeEditor file={selectedFile} />}
+                {activeCenterTab === 'editor' && <CodeEditor file={hydratedSelectedFile} />}
 
                 {activeCenterTab === 'planning' && (
                   <PlanningTab
+                    key={projectId}
                     projectId={projectId}
                     activePlan={activePlan}
                     setActivePlan={handleSetActivePlan}
@@ -322,6 +361,7 @@ export const WorkspacePage: React.FC = () => {
 
                 {activeCenterTab === 'execution' && (
                   <ExecutionTab
+                    key={projectId}
                     projectId={projectId}
                     activePlan={activePlan}
                     onNavigateToPlanning={() => setActiveCenterTab('planning')}
@@ -347,6 +387,7 @@ export const WorkspacePage: React.FC = () => {
           )}
         >
           <AIAssistant
+            key={projectId}
             projectId={projectId}
             repoName={repoName}
             selectedFile={selectedFile}

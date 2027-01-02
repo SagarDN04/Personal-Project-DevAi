@@ -22,8 +22,8 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
           id={textareaId}
           ref={ref}
           className={cn(
-            'w-full bg-surface text-text-primary text-sm rounded-input border border-border p-3 transition-colors',
-            'placeholder:text-text-muted focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent',
+            'w-full bg-input text-text-primary text-sm rounded-input border border-input-border p-3 transition-colors duration-theme',
+            'placeholder:text-text-placeholder hover:border-accent/60 focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent',
             'disabled:opacity-50 disabled:bg-bg-secondary disabled:cursor-not-allowed min-h-[90px]',
             error && 'border-status-error focus:border-status-error focus:ring-status-error',
             className

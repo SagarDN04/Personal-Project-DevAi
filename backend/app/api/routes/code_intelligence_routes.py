@@ -5,14 +5,17 @@ and querying directed dependency graphs.
 """
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from pathlib import Path
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from app.core.config import Settings, get_settings
+from app.core.security import ActorContext, authorize_route_repository_access, get_current_actor
 from app.schemas.code_intelligence_schema import (
     CodebaseIndexResponse,
     DependencyGraphResponse,
     SymbolResponse,
 )
-from app.services.code_indexer import CodeIndexer, get_code_indexer
+from app.services.code_indexer import CodeIndexer, get_code_indexer, resolve_code_indexer
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +40,20 @@ router = APIRouter(prefix="/api/repository", tags=["Code Intelligence"])
 )
 async def generate_codebase_index(
     repository_id: str,
+    request: Request,
     indexer: CodeIndexer = Depends(get_code_indexer),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> CodebaseIndexResponse:
     """Generate or refresh file-level index for a repository."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="index_repository"
+    )
+    if (
+        get_code_indexer not in request.app.dependency_overrides
+        and Path(indexer.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        indexer = resolve_code_indexer(settings)
     try:
         return indexer.index_repository(repository_id=repository_id, force_reindex=True)
     except FileNotFoundError as exc:
@@ -68,9 +82,20 @@ async def generate_codebase_index(
 )
 async def get_codebase_index(
     repository_id: str,
+    request: Request,
     indexer: CodeIndexer = Depends(get_code_indexer),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> CodebaseIndexResponse:
     """Retrieve existing index metadata for a repository."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_index"
+    )
+    if (
+        get_code_indexer not in request.app.dependency_overrides
+        and Path(indexer.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        indexer = resolve_code_indexer(settings)
     try:
         return indexer.get_index(repository_id=repository_id)
     except FileNotFoundError as exc:
@@ -99,9 +124,20 @@ async def get_codebase_index(
 )
 async def get_repository_symbols(
     repository_id: str,
+    request: Request,
     indexer: CodeIndexer = Depends(get_code_indexer),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> SymbolResponse:
     """Retrieve all symbol definitions in the repository."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_symbols"
+    )
+    if (
+        get_code_indexer not in request.app.dependency_overrides
+        and Path(indexer.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        indexer = resolve_code_indexer(settings)
     try:
         return indexer.get_symbols(repository_id=repository_id)
     except FileNotFoundError as exc:
@@ -130,9 +166,20 @@ async def get_repository_symbols(
 )
 async def get_repository_dependencies(
     repository_id: str,
+    request: Request,
     indexer: CodeIndexer = Depends(get_code_indexer),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> DependencyGraphResponse:
     """Retrieve dependency relationships and cycle analysis."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_dependencies"
+    )
+    if (
+        get_code_indexer not in request.app.dependency_overrides
+        and Path(indexer.settings.WORKSPACE_DIR).resolve() != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        indexer = resolve_code_indexer(settings)
     try:
         return indexer.get_dependencies(repository_id=repository_id)
     except FileNotFoundError as exc:

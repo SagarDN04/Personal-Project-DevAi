@@ -1,20 +1,33 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { NavLink } from 'react-router-dom'
-import { LayoutDashboard, FolderGit2, Settings, Terminal } from 'lucide-react'
+import { LayoutDashboard, FolderGit2, Settings, Terminal, UserCheck } from 'lucide-react'
 import { ThemeSwitcher } from '@/components/ui/ThemeSwitcher'
 import { Avatar } from '@/components/ui/Avatar'
 import { Badge } from '@/components/ui/Badge'
-import { useQuery } from '@tanstack/react-query'
-import { api } from '@/services/apiClient'
+import { Button } from '@/components/ui/Button'
+import { AuthModal } from '@/features/auth/AuthModal'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, getAuthToken } from '@/services/apiClient'
 import { cn } from '@/lib/utils'
 
 export const Navbar: React.FC = () => {
+  const queryClient = useQueryClient()
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false)
+  const hasToken = Boolean(getAuthToken())
+
   // Query backend /health to display live connection status
   const { isSuccess } = useQuery({
     queryKey: ['system-health'],
     queryFn: api.getHealth,
     refetchInterval: 30000,
     retry: 1,
+  })
+
+  const { data: currentUser } = useQuery({
+    queryKey: ['auth-me', hasToken],
+    queryFn: api.getMe,
+    enabled: hasToken,
+    retry: false,
   })
 
   const navLinks = [
@@ -85,9 +98,36 @@ export const Navbar: React.FC = () => {
 
           <div className="h-4 w-px bg-border/60 mx-1" />
 
-          <Avatar name="Senior Engineer" size="sm" />
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setIsAuthModalOpen(true)}
+            className="h-8 px-2 text-xs gap-1.5"
+            aria-label="Account & Authentication"
+          >
+            {currentUser ? (
+              <>
+                <UserCheck className="w-3.5 h-3.5 text-status-success" />
+                <span className="hidden sm:inline font-medium text-text-primary">
+                  {currentUser.username}
+                </span>
+              </>
+            ) : (
+              <Avatar name="Local Workspace" size="sm" />
+            )}
+          </Button>
         </div>
       </div>
+
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        currentUser={currentUser || null}
+        onAuthChanged={() => {
+          queryClient.invalidateQueries({ queryKey: ['auth-me'] })
+          queryClient.invalidateQueries({ queryKey: ['repositories'] })
+        }}
+      />
     </header>
   )
 }

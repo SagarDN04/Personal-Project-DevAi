@@ -46,7 +46,9 @@ class TaskExecutionStatus(str, Enum):
     VALIDATING = "VALIDATING"
     APPLYING = "APPLYING"
     COMPLETED = "COMPLETED"
+    NO_CHANGES_REQUIRED = "NO_CHANGES_REQUIRED"
     FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
     SKIPPED = "SKIPPED"
 
 
@@ -142,10 +144,23 @@ class TaskExecutionResult(BaseModel):
 
     task_id: str = Field(..., description="Corresponding planned task ID.")
     task_title: str = Field(default="", description="Human-readable task title.")
+    task_type: Optional[str] = Field(default=None, description="Classified task type (ANALYSIS, DOCUMENTATION, PLANNING, IMPLEMENTATION, TESTING, VALIDATION).")
     status: TaskExecutionStatus = Field(..., description="Per-task execution status.")
     changes_applied: List[str] = Field(
         default_factory=list,
         description="Relative file paths that were successfully created/modified/deleted.",
+    )
+    output_summary: Optional[str] = Field(
+        default=None,
+        description="Structured findings, analysis report, or documentation summary produced by non-mutating or doc tasks.",
+    )
+    accessed_files: List[str] = Field(
+        default_factory=list,
+        description="Repository-relative paths actually inspected while running this task.",
+    )
+    tools_used: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Controlled repository tool invocations executed for this task.",
     )
     validation_results: List[PatchValidationResult] = Field(
         default_factory=list,
@@ -215,6 +230,20 @@ class ExecutionResponse(BaseModel):
     total_tasks: int = Field(default=0)
     completed_tasks: int = Field(default=0)
     failed_tasks: int = Field(default=0)
+    tasks_blocked: int = Field(default=0)
+    tasks_skipped: int = Field(default=0)
+    source_repository_ref: Optional[str] = Field(default=None, description="Safe non-sensitive source repository reference.")
+    execution_workspace_ref: Optional[str] = Field(default=None, description="Safe non-sensitive execution workspace reference.")
+    workspace_init_status: Optional[str] = Field(default=None, description="Workspace initialization verification state (VERIFIED / FAILED).")
+    files_discovered: int = Field(default=0, description="Number of copyable project files discovered in execution workspace.")
+    files_inspected: int = Field(default=0, description="Number of unique project files actually inspected by agents.")
+    test_framework_detected: Optional[str] = Field(default=None)
+    tests_executed: int = Field(default=0)
+    tests_passed: int = Field(default=0)
+    tests_failed: int = Field(default=0)
+    quality_gate_verdict: Optional[str] = Field(default=None)
+    lifecycle_state: Optional[str] = Field(default=None, description="Updated workspace lifecycle state.")
+    finalization_required: bool = Field(default=False, description="True when execution produced isolated changes awaiting finalization sync.")
     error_message: Optional[str] = Field(None, description="Top-level error if execution aborted.")
     started_at: Optional[str] = Field(None, description="ISO 8601 execution start timestamp.")
     completed_at: Optional[str] = Field(None, description="ISO 8601 execution completion timestamp.")
@@ -271,4 +300,37 @@ class RollbackResponse(BaseModel):
     )
     rolled_back_at: str = Field(..., description="ISO 8601 rollback completion timestamp.")
     message: str = Field(default="Rollback completed.")
+
+
+class GeneratedFilePayload(BaseModel):
+    """Relative path and UTF-8 content for browser File System Access finalization."""
+
+    relative_path: str
+    content: str
+
+
+class FinalizeExecutionRequest(BaseModel):
+    """Explicit confirmation to synchronize validated execution files into destination directory."""
+
+    confirm_finalize: bool = Field(..., description="Must be True to synchronize generated files.")
+    overwrite_conflicts: bool = Field(
+        default=False,
+        description="Must be True to overwrite existing conflicting destination files.",
+    )
+
+
+class FinalizeExecutionResponse(BaseModel):
+    """Summary returned after finalizing or checking conflicts on destination synchronization."""
+
+    execution_id: str
+    repository_id: str
+    status: str  # FINALIZED | CONFLICT_DETECTED
+    lifecycle_state: str
+    files_written: List[str] = Field(default_factory=list)
+    conflicts: List[str] = Field(default_factory=list)
+    indexed_file_count: int = 0
+    destination_synced: bool = False
+    target_directory_label: Optional[str] = None
+    message: str = ""
+    generated_files: List[GeneratedFilePayload] = Field(default_factory=list)
 

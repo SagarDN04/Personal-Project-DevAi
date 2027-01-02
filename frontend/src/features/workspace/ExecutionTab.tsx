@@ -15,6 +15,7 @@ import {
   Ban,
   CheckCircle2,
   XCircle,
+  FolderCheck,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
@@ -22,11 +23,14 @@ import { Card } from '@/components/ui/Card'
 import { Modal } from '@/components/ui/Modal'
 import { Input } from '@/components/ui/Input'
 import { useToast } from '@/components/ui/Toast'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/services/apiClient'
+import { getLocalDirectoryHandle } from '@/features/projects/localDirectoryStore'
+import { writeFilesToDirectoryHandle } from '@/features/projects/folderImportHelpers'
 import type {
   ExecutionPlanResponse,
   ExecutionResponse,
+  FinalizeExecutionResponse,
   RollbackResponse,
   ValidationReportResponse,
   ValidationResponse,
@@ -65,6 +69,8 @@ function getTaskBadgeProps(status: string, isBlocked: boolean): {
   switch (status) {
     case 'COMPLETED':
       return { variant: 'success', label: 'COMPLETED' }
+    case 'NO_CHANGES_REQUIRED':
+      return { variant: 'success', label: 'NO CHANGES REQUIRED' }
     case 'FAILED':
       return { variant: 'error', label: 'FAILED' }
     case 'SKIPPED':
@@ -86,10 +92,14 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
   setRollbackInfo: setControlledRollbackInfo,
 }) => {
   const { addToast } = useToast()
+  const queryClient = useQueryClient()
 
   // Modal & notes state
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false)
   const [isRollbackModalOpen, setIsRollbackModalOpen] = useState(false)
+  const [isFinalizeConflictModalOpen, setIsFinalizeConflictModalOpen] = useState(false)
+  const [finalizeConflicts, setFinalizeConflicts] = useState<string[]>([])
+  const [finalizationResult, setFinalizationResult] = useState<FinalizeExecutionResponse | null>(null)
   const [executionNotes, setExecutionNotes] = useState('')
   const [fetchedReportForExecId, setFetchedReportForExecId] = useState<string | null>(null)
 
@@ -204,6 +214,8 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
     onSuccess: (data) => {
       setCurrentValidation(null)
       setRollbackInfo(null)
+      setFinalizationResult(null)
+      setFinalizeConflicts([])
       setFetchedReportForExecId(null)
       setCurrentExecution(data)
       setIsConfirmModalOpen(false)
@@ -309,6 +321,72 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
     },
   })
 
+  // 4. Finalize Execution Mutation: POST /api/execution/{projectId}/{executionId}/finalize
+  const finalizeMutation = useMutation({
+    mutationFn: async (overwriteConflicts: boolean = false) => {
+      if (!currentExecution) throw new Error('No execution run available to finalize.')
+      return api.finalizeExecution(
+        projectId,
+        currentExecution.execution_id,
+        true,
+        overwriteConflicts
+      )
+    },
+    onSuccess: async (res, overwriteConflicts) => {
+      if (res.status === 'CONFLICT_DETECTED') {
+        setFinalizeConflicts(res.conflicts || [])
+        setIsFinalizeConflictModalOpen(true)
+        return
+      }
+
+      const localHandle = getLocalDirectoryHandle(projectId)
+      if (localHandle && res.generated_files && res.generated_files.length > 0) {
+        try {
+          const handleRes = await writeFilesToDirectoryHandle(
+            localHandle,
+            res.generated_files,
+            Boolean(overwriteConflicts)
+          )
+          if (handleRes.conflicts.length > 0 && !overwriteConflicts) {
+            setFinalizeConflicts(handleRes.conflicts)
+            setIsFinalizeConflictModalOpen(true)
+            return
+          }
+        } catch {
+          // Non-fatal: server workspace already synced
+        }
+      }
+
+      setFinalizationResult(res)
+      setIsFinalizeConflictModalOpen(false)
+      setFinalizeConflicts([])
+      if (currentExecution) {
+        setCurrentExecution({
+          ...currentExecution,
+          lifecycle_state: res.lifecycle_state,
+          finalization_required: false,
+        })
+      }
+      queryClient.invalidateQueries({ queryKey: ['repositories'] })
+      queryClient.invalidateQueries({ queryKey: ['repository', projectId] })
+      queryClient.invalidateQueries({ queryKey: ['code-index', projectId] })
+      addToast({
+        title: 'Project Finalized',
+        message:
+          res.message ||
+          `Synchronized ${res.files_written.length} files (${res.indexed_file_count} indexed).`,
+        type: 'success',
+      })
+    },
+    onError: (err: any) => {
+      addToast({
+        title: 'Finalization Failed',
+        message: err.response?.data?.detail || 'Could not synchronize generated project files.',
+        type: 'error',
+      })
+    },
+  })
+
   // Case 1: No Plan or Plan Not Approved
   if (!activePlan || activePlan.approval_status !== 'APPROVED') {
     return (
@@ -407,6 +485,78 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
           >
             Execute Plan
           </Button>
+
+          {executePlanMutation.isError && (
+            <div
+              role="alert"
+              className="text-left p-3.5 rounded bg-status-error/10 border border-status-error/30 text-xs space-y-2"
+            >
+              <div className="flex items-start space-x-2">
+                <XCircle className="w-4 h-4 text-status-error shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-status-error block">
+                    Pre-Execution Validation Blocked
+                  </span>
+                  <p className="text-text-secondary mt-0.5">
+                    {(executePlanMutation.error as any)?.response?.data?.detail ||
+                      'Execution could not start.'}
+                  </p>
+                </div>
+              </div>
+              {(executePlanMutation.error as any)?.response?.data?.diagnostic && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 font-mono text-[11px] text-text-muted border-t border-border/40">
+                  <div>
+                    Repo:{' '}
+                    <span className="text-text-primary">
+                      {(executePlanMutation.error as any).response.data.diagnostic.repository_id}
+                    </span>
+                  </div>
+                  <div>
+                    Status:{' '}
+                    <span className="text-text-primary">
+                      {
+                        (executePlanMutation.error as any).response.data.diagnostic
+                          .workspace_init_status
+                      }
+                    </span>
+                  </div>
+                  <div>
+                    Source Exists:{' '}
+                    <span className="text-text-primary">
+                      {String(
+                        (executePlanMutation.error as any).response.data.diagnostic
+                          .source_directory_exists
+                      )}
+                    </span>
+                  </div>
+                  <div>
+                    Discovered:{' '}
+                    <span className="text-text-primary">
+                      {
+                        (executePlanMutation.error as any).response.data.diagnostic
+                          .file_discovery_count
+                      }
+                    </span>
+                  </div>
+                  <div>
+                    Excluded:{' '}
+                    <span className="text-text-primary">
+                      {
+                        (executePlanMutation.error as any).response.data.diagnostic
+                          .excluded_file_count
+                      }
+                    </span>
+                  </div>
+                  <div>
+                    Path Check:{' '}
+                    <span className="text-text-primary">
+                      {(executePlanMutation.error as any).response.data.diagnostic.path_validation}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </Card>
       )}
 
@@ -531,6 +681,22 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
               </div>
             </div>
 
+            {/* Finalization Banner */}
+            {finalizationResult && (
+              <div className="p-3 rounded bg-status-success/10 border border-status-success/30 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-status-success flex items-center space-x-1.5">
+                    <FolderCheck className="w-3.5 h-3.5" />
+                    <span>Project Synchronized & Finalized ({finalizationResult.files_written.length} files)</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-text-muted">
+                    Indexed {finalizationResult.indexed_file_count} files
+                  </span>
+                </div>
+                <p className="text-text-secondary">{finalizationResult.message}</p>
+              </div>
+            )}
+
             {/* Execution-Level Failure / Warning Message */}
             {currentExecution.error_message && (
               <div
@@ -595,9 +761,9 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                 </span>
                 <span className="text-lg font-bold font-mono text-status-error">
                   {currentExecution.failed_tasks}
-                  {typeof currentExecution.skipped_tasks === 'number' &&
-                  currentExecution.skipped_tasks > 0
-                    ? ` / ${currentExecution.skipped_tasks}`
+                  {typeof (currentExecution.tasks_skipped ?? currentExecution.skipped_tasks) === 'number' &&
+                  (currentExecution.tasks_skipped ?? currentExecution.skipped_tasks ?? 0) > 0
+                    ? ` / ${currentExecution.tasks_skipped ?? currentExecution.skipped_tasks}`
                     : ''}
                 </span>
               </div>
@@ -613,6 +779,71 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                 </span>
               </div>
             </div>
+
+            {/* Workspace Provenance & Inspection Evidence Strip */}
+            {(typeof currentExecution.files_discovered === 'number' ||
+              typeof currentExecution.files_inspected === 'number' ||
+              currentExecution.workspace_init_status ||
+              currentExecution.execution_workspace_ref ||
+              currentExecution.quality_gate_verdict) && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                <div className="p-2.5 rounded-card bg-bg-secondary/30 border border-border/50">
+                  <span className="text-[10px] text-text-muted uppercase block font-medium">
+                    Files Discovered
+                  </span>
+                  <span className="text-sm font-bold font-mono text-text-primary">
+                    {currentExecution.files_discovered ?? 0}
+                  </span>
+                </div>
+
+                <div className="p-2.5 rounded-card bg-bg-secondary/30 border border-border/50">
+                  <span className="text-[10px] text-text-muted uppercase block font-medium">
+                    Files Inspected
+                  </span>
+                  <span className="text-sm font-bold font-mono text-accent">
+                    {currentExecution.files_inspected ?? 0}
+                  </span>
+                </div>
+
+                <div className="p-2.5 rounded-card bg-bg-secondary/30 border border-border/50">
+                  <span className="text-[10px] text-text-muted uppercase block font-medium">
+                    Tasks Blocked
+                  </span>
+                  <span className="text-sm font-bold font-mono text-status-warning">
+                    {currentExecution.tasks_blocked ?? 0}
+                  </span>
+                </div>
+
+                <div className="p-2.5 rounded-card bg-bg-secondary/30 border border-border/50">
+                  <span className="text-[10px] text-text-muted uppercase block font-medium">
+                    Workspace / Gate
+                  </span>
+                  <span className="text-xs font-semibold font-mono text-text-primary block truncate">
+                    {currentExecution.workspace_init_status || 'INITIALIZED'}
+                    {currentExecution.quality_gate_verdict
+                      ? ` • ${currentExecution.quality_gate_verdict}`
+                      : ''}
+                  </span>
+                </div>
+
+                {(currentExecution.source_repository_ref || currentExecution.execution_workspace_ref) && (
+                  <div className="col-span-2 sm:col-span-4 px-2.5 py-2 rounded bg-bg-secondary/20 border border-border/40 text-[11px] font-mono text-text-muted flex flex-wrap gap-x-4 gap-y-1">
+                    {currentExecution.source_repository_ref && (
+                      <span>Source: {currentExecution.source_repository_ref}</span>
+                    )}
+                    {currentExecution.execution_workspace_ref && (
+                      <span>Isolated Workspace: {currentExecution.execution_workspace_ref}</span>
+                    )}
+                    {currentExecution.test_framework_detected && (
+                      <span>
+                        Framework: {formatFrameworkLabel(currentExecution.test_framework_detected)} (
+                        {currentExecution.tests_passed ?? 0}/{currentExecution.tests_executed ?? 0} passed)
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Polling Notice if Running */}
             {isRunning && (
@@ -642,6 +873,11 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                             <span className="font-mono text-[11px] text-text-muted shrink-0">
                               {task.task_id}
                             </span>
+                            {task.task_type && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border text-text-secondary shrink-0">
+                                {task.task_type}
+                              </span>
+                            )}
                             <span className="font-semibold text-text-primary truncate">
                               {task.task_title || task.task_id}
                             </span>
@@ -650,6 +886,18 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                             {badge.label}
                           </Badge>
                         </div>
+
+                        {task.output_summary && (
+                          <div className="p-2 rounded bg-surface border border-border/60 text-[11px] text-text-secondary whitespace-pre-wrap leading-relaxed">
+                            {task.output_summary}
+                          </div>
+                        )}
+
+                        {task.accessed_files && task.accessed_files.length > 0 && (
+                          <div className="font-mono text-[10px] text-text-muted truncate">
+                            Inspected ({task.accessed_files.length}): {task.accessed_files.slice(0, 6).join(', ')}
+                          </div>
+                        )}
 
                         {task.changes_applied && task.changes_applied.length > 0 && (
                           <div className="font-mono text-[11px] text-text-secondary">
@@ -736,6 +984,44 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
             </div>
           </Card>
 
+          {/* Finalize Conflict Resolution Modal */}
+          <Modal
+            isOpen={isFinalizeConflictModalOpen}
+            onClose={() => !finalizeMutation.isPending && setIsFinalizeConflictModalOpen(false)}
+            title="Destination File Conflicts Detected"
+          >
+            <div className="space-y-4">
+              <div className="p-3 bg-status-warning/10 border border-status-warning/30 rounded text-xs text-text-secondary space-y-1.5">
+                <p className="font-semibold text-status-warning">
+                  The following destination files already exist with different contents:
+                </p>
+                <ul className="list-disc pl-5 font-mono text-[11px] max-h-36 overflow-y-auto space-y-0.5">
+                  {finalizeConflicts.map((c) => (
+                    <li key={c}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={finalizeMutation.isPending}
+                  onClick={() => setIsFinalizeConflictModalOpen(false)}
+                >
+                  Keep Existing Files
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  isLoading={finalizeMutation.isPending}
+                  onClick={() => finalizeMutation.mutate(true)}
+                >
+                  Approve Overwrite & Finalize
+                </Button>
+              </div>
+            </div>
+          </Modal>
+
           {/* Automated Testing & Quality Gate Section */}
           <Card className="p-5 bg-surface border border-border space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/60 pb-3">
@@ -752,7 +1038,7 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {currentValidation && !hasLogsLoaded && !isRolledBack && (
                   <Button
                     variant="outline"
@@ -775,6 +1061,29 @@ export const ExecutionTab: React.FC<ExecutionTabProps> = ({
                 >
                   {currentValidation ? 'Validated' : 'Run Sandbox Tests'}
                 </Button>
+
+                {isExecutionComplete &&
+                  !isRolledBack &&
+                  (currentExecution.finalization_required ||
+                    currentExecution.lifecycle_state === 'READY_FOR_FINALIZATION') &&
+                  currentExecution.lifecycle_state !== 'FINALIZED' && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isLoading={finalizeMutation.isPending}
+                      disabled={finalizeMutation.isPending}
+                      onClick={() => finalizeMutation.mutate(false)}
+                      leftIcon={<FolderCheck className="w-3.5 h-3.5" />}
+                    >
+                      Finalize Project
+                    </Button>
+                  )}
+
+                {currentExecution.lifecycle_state === 'FINALIZED' && (
+                  <Badge variant="success" size="sm">
+                    Finalized
+                  </Badge>
+                )}
               </div>
             </div>
 

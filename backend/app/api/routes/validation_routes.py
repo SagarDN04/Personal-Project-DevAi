@@ -27,6 +27,10 @@ from app.agents.test_runner_agent import (
     ValidationError,
     get_validation_runner,
 )
+from app.core.config import Settings, get_settings
+from app.core.database import get_db_session
+from app.core.security import ActorContext, authorize_route_repository_access, get_current_actor
+from app.models.entities import ValidationHistoryRecord
 from app.schemas.validation_schema import (
     ValidationRecord,
     ValidationReportResponse,
@@ -94,8 +98,13 @@ async def run_validation(
     execution_id: str,
     body: Optional[ValidationRequest] = None,
     runner: TestRunnerAgent = Depends(get_validation_runner),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> ValidationResponse:
     """Trigger sandbox test execution for the given execution workspace."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="run_validation"
+    )
     notes = body.run_notes if body else None
     logger.info(
         "POST /api/validation/%s/%s/run", repository_id, execution_id
@@ -128,6 +137,45 @@ async def run_validation(
 
 
 @router.get(
+    "/{repository_id}/history",
+    status_code=status.HTTP_200_OK,
+    summary="List validation history for an owned repository",
+)
+async def list_validation_history(
+    repository_id: str,
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
+) -> list:
+    """Return persisted validation history rows for the authorized repository."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="list_validation_history"
+    )
+    with get_db_session(settings) as session:
+        rows = (
+            session.query(ValidationHistoryRecord)
+            .filter(ValidationHistoryRecord.repository_id == repository_id)
+            .order_by(ValidationHistoryRecord.created_at.desc())
+            .all()
+        )
+        return [
+            {
+                "validation_id": r.id,
+                "repository_id": r.repository_id,
+                "execution_id": r.execution_id,
+                "decision": r.decision,
+                "framework": r.framework,
+                "passed": r.passed,
+                "failed": r.failed,
+                "errors": r.errors,
+                "duration_seconds": r.duration_seconds,
+                "created_at": r.created_at,
+                "completed_at": r.completed_at,
+            }
+            for r in rows
+        ]
+
+
+@router.get(
     "/{repository_id}/{validation_id}",
     response_model=ValidationStatusResponse,
     status_code=status.HTTP_200_OK,
@@ -138,8 +186,13 @@ async def get_validation_status(
     repository_id: str,
     validation_id: str,
     runner: TestRunnerAgent = Depends(get_validation_runner),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> ValidationStatusResponse:
     """Return lightweight status for the given validation_id."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_validation_status"
+    )
     try:
         record = runner.get_validation(repository_id, validation_id)
     except FileNotFoundError as exc:
@@ -179,8 +232,13 @@ async def get_validation_report(
     repository_id: str,
     execution_id: str,
     runner: TestRunnerAgent = Depends(get_validation_runner),
+    actor: ActorContext = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings),
 ) -> ValidationReportResponse:
     """Return the full validation report for the given execution_id."""
+    authorize_route_repository_access(
+        repository_id=repository_id, actor=actor, settings=settings, action="get_validation_report"
+    )
     try:
         record = runner.get_report_for_execution(repository_id, execution_id)
     except FileNotFoundError as exc:

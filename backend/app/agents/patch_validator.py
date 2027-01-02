@@ -50,7 +50,6 @@ PROTECTED_NAMES: Set[str] = {
     ".env.staging",
     ".env.production",
     ".env.test",
-    ".env.example",
     "id_rsa",
     "id_rsa.pub",
     "id_ed25519",
@@ -96,6 +95,12 @@ MAX_CREATE_SIZE_BYTES = 512 * 1024  # 512 KB
 _TRAVERSAL_RE = re.compile(r"\.\.[/\\]|[/\\]\.\.")
 
 
+SAFE_ENV_TEMPLATE_NAMES: Set[str] = {
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+}
+
 def check_protected_relative_path(clean_parts: Tuple[str, ...]) -> Optional[str]:
     """Return an error reason if any normalized path part or leaf targets a protected resource."""
     for part in clean_parts:
@@ -109,7 +114,7 @@ def check_protected_relative_path(clean_parts: Tuple[str, ...]) -> Optional[str]
     leaf_lower = leaf_name.lower()
     if leaf_lower in _PROTECTED_NAMES_LOWER:
         return f"Modification of protected file '{leaf_name}' is not permitted."
-    if leaf_lower.startswith(".env"):
+    if leaf_lower.startswith(".env") and leaf_lower not in SAFE_ENV_TEMPLATE_NAMES:
         return f"Modification of environment file '{leaf_name}' is not permitted."
 
     suffix = Path(leaf_name).suffix.lower()
@@ -263,8 +268,8 @@ class PatchValidator:
         if name.lower() in _PROTECTED_NAMES_LOWER:
             return f"Modification of protected file '{name}' is not permitted."
 
-        # Also block any .env.* variant
-        if name.lower().startswith(".env"):
+        # Also block any .env.* variant (except safe example/sample/template files)
+        if name.lower().startswith(".env") and name.lower() not in SAFE_ENV_TEMPLATE_NAMES:
             return f"Modification of environment file '{name}' is not permitted."
 
         if suffix in PROTECTED_EXTENSIONS:

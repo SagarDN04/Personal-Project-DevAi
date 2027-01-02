@@ -42,7 +42,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     src: true,
   })
 
-  const isDemo = projectId.startsWith('demo-')
+  const isDemo = false
 
   // 1. Fetch real repository metadata from FastAPI: GET /api/repository/{projectId}
   const {
@@ -295,26 +295,43 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           </div>
         )}
 
-        {/* Index Generation Callout if repository exists but AST index is pending */}
-        {!isDemo && !isRepoLoading && !isRepoError && (!indexData || indexData.files?.length === 0) && (
-          <div className="p-3 mb-2 rounded-card bg-bg-secondary/60 border border-border/80 space-y-2">
+        {/* Index Generation Callout if repository has files but AST index is pending */}
+        {!isDemo &&
+          !isRepoLoading &&
+          !isRepoError &&
+          (repoData?.file_count ?? 0) > 0 &&
+          (!indexData || indexData.files?.length === 0) && (
+            <div className="p-3 mb-2 rounded-card bg-bg-secondary/60 border border-border/80 space-y-2">
+              <div className="flex items-center space-x-1.5 text-xs font-medium text-text-primary">
+                <FileQuestion className="w-3.5 h-3.5 text-status-info shrink-0" />
+                <span>AST Index Not Generated</span>
+              </div>
+              <p className="text-[11px] text-text-secondary leading-relaxed">
+                Generate the AST index to extract functions, classes, and full file hierarchy.
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                className="w-full h-7 text-xs"
+                isLoading={indexMutation.isPending}
+                onClick={() => indexMutation.mutate()}
+                leftIcon={<RefreshCw className="w-3 h-3" />}
+              >
+                Index Codebase
+              </Button>
+            </div>
+          )}
+
+        {/* Greenfield Callout when repository is an initialized empty folder */}
+        {!isDemo && !isRepoLoading && !isRepoError && repoData?.file_count === 0 && (
+          <div className="p-3 mb-2 rounded-card bg-accent-subtle/20 border border-accent/30 space-y-1.5">
             <div className="flex items-center space-x-1.5 text-xs font-medium text-text-primary">
-              <FileQuestion className="w-3.5 h-3.5 text-status-info shrink-0" />
-              <span>AST Index Not Generated</span>
+              <FolderOpen className="w-3.5 h-3.5 text-accent shrink-0" />
+              <span>Empty Project Workspace</span>
             </div>
             <p className="text-[11px] text-text-secondary leading-relaxed">
-              Generate the AST index to extract functions, classes, and full file hierarchy.
+              This workspace starts empty. Use the Planning Council or AI Assistant to generate initial files from your instructions.
             </p>
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full h-7 text-xs"
-              isLoading={indexMutation.isPending}
-              onClick={() => indexMutation.mutate()}
-              leftIcon={<RefreshCw className="w-3 h-3" />}
-            >
-              Index Codebase
-            </Button>
           </div>
         )}
 

@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_COMMANDS: dict[TestFramework, List[str]] = {
     TestFramework.PYTEST: ["pytest", "--tb=short", "-v", "--no-header"],
+    TestFramework.DJANGO: ["python", "manage.py", "test", "--noinput"],
     TestFramework.UNITTEST: ["python", "-m", "unittest", "discover", "-v"],
     TestFramework.NPM_TEST: ["node", "--test"],
     TestFramework.JEST: ["jest", "--ci", "--runInBand", "--no-cache", "--watchman=false"],
@@ -46,6 +47,9 @@ ALLOWED_COMMANDS: dict[TestFramework, List[str]] = {
     ],
     TestFramework.MAVEN: ["mvn", "test", "-B"],
     TestFramework.GRADLE: ["gradle", "test", "--no-daemon", "--console=plain", "--project-cache-dir", "/tmp/.gradle-project"],
+    TestFramework.GO_TEST: ["go", "test", "-v", "./..."],
+    TestFramework.DOTNET_TEST: ["dotnet", "test", "--no-restore"],
+    TestFramework.PHPUNIT: ["vendor/bin/phpunit", "--no-coverage"],
 }
 
 # Verified linux/amd64 official base image SHA-256 digests
@@ -63,12 +67,16 @@ FRAMEWORK_BASE_DIGESTS: dict[TestFramework, str] = {
 # Dedicated hardened offline DevPilot runners use devpilot/* (built from pinned @sha256 bases).
 FRAMEWORK_IMAGES: dict[TestFramework, str] = {
     TestFramework.PYTEST: "devpilot/python-test-runner:3.11.9",
+    TestFramework.DJANGO: "devpilot/python-test-runner:3.11.9",
     TestFramework.UNITTEST: "devpilot/python-test-runner:3.11.9",
     TestFramework.NPM_TEST: "devpilot/node-test-runner:20.15.0",
     TestFramework.JEST: "devpilot/node-test-runner:20.15.0",
     TestFramework.VITEST: "devpilot/node-test-runner:20.15.0",
     TestFramework.MAVEN: "devpilot/maven-test-runner:3.9.8",
     TestFramework.GRADLE: "devpilot/gradle-test-runner:8.8",
+    TestFramework.GO_TEST: "golang:1.22-alpine",
+    TestFramework.DOTNET_TEST: "mcr.microsoft.com/dotnet/sdk:8.0",
+    TestFramework.PHPUNIT: "php:8.3-cli-alpine",
     TestFramework.UNKNOWN: "",
 }
 
@@ -127,12 +135,140 @@ class TestCommandDetector:
             allowlisted command to pass to the Docker sandbox, or an empty list
             when TestFramework.UNKNOWN is returned.
         """
-        if not workspace_path.is_dir():
-            logger.warning(
-                "TestCommandDetector: workspace '%s' is not a directory.", workspace_path
-            )
-            return TestFramework.UNKNOWN, []
+        framework, command, _detected_root = self.detect_with_root(workspace_path)
+        return framework, command
 
+    def detect_with_root(self, workspace_path: Path) -> Tuple[TestFramework, List[str], Path]:
+        """Inspect *workspace_path* (unwrapping single wrapper or monorepo subdirs)
+        and return (framework, command, project_root_path)."""
+        if not workspace_path.is_dir() or is_symlink_or_reparse_point(workspace_path):
+            logger.warning(
+                "TestCommandDetector: workspace '%s' is not a safe directory.", workspace_path
+            )
+            return TestFramework.UNKNOWN, [], workspace_path
+
+        for candidate_root in self._candidate_project_roots(workspace_path):
+            fw, cmd = self._detect_at_root(candidate_root)
+            if fw != TestFramework.UNKNOWN:
+                return fw, cmd, candidate_root
+
+        logger.info("No recognised test framework found in '%s'.", workspace_path)
+        return TestFramework.UNKNOWN, [], workspace_path
+
+    def diagnose_unknown(self, workspace_path: Path) -> str:
+        """Distinguish between 'no tests present' and 'unsupported test framework'."""
+        test_patterns = (
+            "test*.py",
+            "*_test.py",
+            "*.test.ts",
+            "*.test.tsx",
+            "*.test.js",
+            "*.test.jsx",
+            "*.spec.ts",
+            "*.spec.tsx",
+            "*.spec.js",
+            "*.spec.jsx",
+            "*_test.go",
+            "*Test.java",
+            "*Test.php",
+        )
+        has_test_files = any(
+            True
+            for pat in test_patterns
+            for _ in self._find_files(workspace_path, pat, self._MAX_SEARCH_DEPTH)
+        )
+        if has_test_files:
+            return (
+                "Discovered test files in workspace, but no supported/configured test framework "
+                "(pytest, unittest, vitest, jest, node:test, maven, gradle, go, dotnet, phpunit) matched."
+            )
+        return "No test files or supported test runner configuration found in execution workspace."
+
+    def _candidate_project_roots(self, workspace_path: Path) -> List[Path]:
+        """Return candidate project roots ordered cleanly so single-folder wrappers unwrap first."""
+        ws_resolved = workspace_path.resolve()
+        ignored_dirs_lower = {
+            "executions",
+            "plans",
+            "validations",
+            "_rollback",
+            "__pycache__",
+            ".git",
+            ".venv",
+            "venv",
+            "node_modules",
+        }
+        metadata_files_lower = {
+            "execution_state.json",
+            "devpilot_analysis.json",
+            "code_index.json",
+            "symbols.json",
+            "dependency_graph.json",
+            "manifest.json",
+            ".execution.lock",
+        }
+
+        # Unwrap pure single-wrapper folder(s) (e.g. executions/<exec_id>/<project_name>/)
+        unwrapped: Path = workspace_path
+        wrapped_chain: List[Path] = []
+        for _ in range(2):
+            try:
+                entries = [
+                    e
+                    for e in unwrapped.iterdir()
+                    if not is_symlink_or_reparse_point(e)
+                    and e.name.lower() not in ignored_dirs_lower
+                    and e.name.lower() not in metadata_files_lower
+                    and not e.name.lower().endswith(".tmp")
+                ]
+            except OSError:
+                break
+            dirs = [e for e in entries if e.is_dir()]
+            files = [e for e in entries if e.is_file()]
+            if len(dirs) == 1 and len(files) == 0:
+                wrapped_chain.append(dirs[0])
+                unwrapped = dirs[0]
+            else:
+                break
+
+        roots: List[Path] = []
+        seen: Set[Path] = set()
+
+        def _add(p: Path) -> None:
+            if is_symlink_or_reparse_point(p) or not p.is_dir():
+                return
+            try:
+                rp = p.resolve()
+                rp.relative_to(ws_resolved)
+            except (OSError, ValueError):
+                return
+            if rp not in seen:
+                seen.add(rp)
+                roots.append(p)
+
+        # Prioritize unwrapped single-project root first, then raw workspace_path
+        for w in reversed(wrapped_chain):
+            _add(w)
+        _add(workspace_path)
+
+        # Common monorepo / fullstack subdirectories under primary roots
+        for base in list(roots):
+            for sub in ("backend", "api", "server", "frontend", "web", "client", "app"):
+                _add(base / sub)
+
+        # Fallback: inspect immediate non-ignored subdirectories (e.g. wrapped folder alongside docs/)
+        primary = wrapped_chain[-1] if wrapped_chain else workspace_path
+        try:
+            for item in sorted(primary.iterdir(), key=lambda p: p.name.lower()):
+                if item.is_dir() and item.name.lower() not in ignored_dirs_lower:
+                    _add(item)
+        except OSError:
+            pass
+
+        return roots
+
+    def _detect_at_root(self, workspace_path: Path) -> Tuple[TestFramework, List[str]]:
+        """Run allowlisted framework detection rooted at a specific directory."""
         logger.debug("Detecting test framework in '%s'.", workspace_path)
 
         # --- Python: pytest (highest priority among Python frameworks) ---
@@ -147,23 +283,46 @@ class TestCommandDetector:
             return js_fw, list(ALLOWED_COMMANDS[js_fw])
 
         # --- Java: Maven ---
-        if (workspace_path / "pom.xml").is_file():
+        if self._safe_has_file(workspace_path, "pom.xml"):
             logger.info("Detected framework: Maven (pom.xml found).")
             return TestFramework.MAVEN, list(ALLOWED_COMMANDS[TestFramework.MAVEN])
 
         # --- Java: Gradle ---
-        if (workspace_path / "build.gradle").is_file() or (
-            workspace_path / "build.gradle.kts"
-        ).is_file():
+        if self._safe_has_file(workspace_path, "build.gradle") or self._safe_has_file(
+            workspace_path, "build.gradle.kts"
+        ):
             logger.info("Detected framework: Gradle (build.gradle found).")
             return TestFramework.GRADLE, list(ALLOWED_COMMANDS[TestFramework.GRADLE])
+
+        # --- Python: Django manage.py ---
+        if self._safe_has_file(workspace_path, "manage.py"):
+            logger.info("Detected framework: Django (manage.py found).")
+            return TestFramework.DJANGO, list(ALLOWED_COMMANDS[TestFramework.DJANGO])
+
+        # --- Go: go.mod / *_test.go ---
+        if self._safe_has_file(workspace_path, "go.mod") and any(
+            self._find_files(workspace_path, "*_test.go", self._MAX_SEARCH_DEPTH)
+        ):
+            logger.info("Detected framework: Go test (go.mod and *_test.go found).")
+            return TestFramework.GO_TEST, list(ALLOWED_COMMANDS[TestFramework.GO_TEST])
+
+        # --- C# / .NET: *.csproj ---
+        if any(self._find_files(workspace_path, "*.csproj", self._MAX_SEARCH_DEPTH)):
+            logger.info("Detected framework: dotnet test (.csproj found).")
+            return TestFramework.DOTNET_TEST, list(ALLOWED_COMMANDS[TestFramework.DOTNET_TEST])
+
+        # --- PHP / Laravel: phpunit.xml / *Test.php ---
+        if self._safe_has_file(workspace_path, "phpunit.xml") or any(
+            self._find_files(workspace_path, "*Test.php", self._MAX_SEARCH_DEPTH)
+        ):
+            logger.info("Detected framework: PHPUnit.")
+            return TestFramework.PHPUNIT, list(ALLOWED_COMMANDS[TestFramework.PHPUNIT])
 
         # --- Python: unittest (fallback — test*.py files present) ---
         if self._has_python_test_files(workspace_path):
             logger.info("Detected framework: unittest (test*.py files found).")
             return TestFramework.UNITTEST, list(ALLOWED_COMMANDS[TestFramework.UNITTEST])
 
-        logger.info("No recognised test framework found in '%s'.", workspace_path)
         return TestFramework.UNKNOWN, []
 
     # ------------------------------------------------------------------
@@ -173,30 +332,27 @@ class TestCommandDetector:
     def _has_pytest_config(self, workspace: Path) -> bool:
         """Return True if any pytest configuration indicator exists."""
         # Direct config files at workspace root
-        if (workspace / "pytest.ini").is_file():
+        if self._safe_has_file(workspace, "pytest.ini"):
             return True
-        if (workspace / "conftest.py").is_file():
+        if self._safe_has_file(workspace, "conftest.py"):
             return True
 
         # pyproject.toml with [tool.pytest.ini_options]
-        pyproject = workspace / "pyproject.toml"
-        if pyproject.is_file():
-            try:
-                content = pyproject.read_text(encoding="utf-8", errors="replace")
-                if "[tool.pytest.ini_options]" in content:
-                    return True
-            except OSError:
-                pass
+        pyproject_text = self._safe_read_workspace_file(workspace, "pyproject.toml")
+        if pyproject_text and "[tool.pytest.ini_options]" in pyproject_text:
+            return True
 
         # setup.cfg with [tool:pytest]
-        setup_cfg = workspace / "setup.cfg"
-        if setup_cfg.is_file():
-            try:
-                content = setup_cfg.read_text(encoding="utf-8", errors="replace")
-                if "[tool:pytest]" in content:
+        setup_text = self._safe_read_workspace_file(workspace, "setup.cfg")
+        if setup_text and "[tool:pytest]" in setup_text:
+            return True
+
+        # requirements*.txt declaring pytest when Python test files are present
+        for req_name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
+            req_text = self._safe_read_workspace_file(workspace, req_name)
+            if req_text and re.search(r"(?im)^\s*pytest(?:\s|[=<>!~]|$)", req_text):
+                if self._has_python_test_files(workspace):
                     return True
-            except OSError:
-                pass
 
         # conftest.py anywhere within the depth limit
         for conftest in self._find_files(workspace, "conftest.py", self._MAX_SEARCH_DEPTH):
@@ -335,19 +491,26 @@ class TestCommandDetector:
         return self._detect_js_framework(workspace) == TestFramework.NPM_TEST
 
     def _has_python_test_files(self, workspace: Path) -> bool:
-        """Return True if any test*.py file exists within the depth limit."""
+        """Return True if any test*.py or *_test.py file exists within the depth limit."""
         for _ in self._find_files(workspace, "test*.py", self._MAX_SEARCH_DEPTH):
+            return True
+        for _ in self._find_files(workspace, "*_test.py", self._MAX_SEARCH_DEPTH):
             return True
         return False
 
     @staticmethod
     def _find_files(root: Path, pattern: str, max_depth: int):
-        """Yield files matching *pattern* up to *max_depth* subdirectory levels."""
+        """Yield safe non-symlink files matching *pattern* up to *max_depth* subdirectory levels."""
+        excluded_dirs = {"node_modules", ".git", ".venv", "venv", "__pycache__", "dist", "build", "executions", "validations"}
         try:
             for item in root.rglob(pattern):
-                # Count depth relative to root
                 try:
-                    relative_parts = item.relative_to(root).parts
+                    if is_symlink_or_reparse_point(item):
+                        continue
+                    rel = item.relative_to(root)
+                    relative_parts = rel.parts
+                    if any(part in excluded_dirs for part in relative_parts[:-1]):
+                        continue
                     if len(relative_parts) <= max_depth and item.is_file():
                         yield item
                 except ValueError:

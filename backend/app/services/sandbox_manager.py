@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional, Set, Union
 import requests.exceptions
 import urllib3.exceptions
 
+from app.agents.path_safety import is_symlink_or_reparse_point
 from app.agents.test_command_detector import ALLOWED_COMMANDS, FRAMEWORK_IMAGES
 from app.core.config import get_settings
 from app.schemas.validation_schema import TestFramework
@@ -77,6 +78,10 @@ ALLOWED_EXACT_COMMANDS: Dict[TestFramework, List[List[str]]] = {
         list(ALLOWED_COMMANDS[TestFramework.PYTEST]),
         ["pytest"],  # shorthand permitted for minimal invocations
     ],
+    TestFramework.DJANGO: [
+        list(ALLOWED_COMMANDS[TestFramework.DJANGO]),
+        ["python", "manage.py", "test"],
+    ],
     TestFramework.UNITTEST: [
         list(ALLOWED_COMMANDS[TestFramework.UNITTEST]),
         ["python", "-m", "unittest"],
@@ -97,6 +102,18 @@ ALLOWED_EXACT_COMMANDS: Dict[TestFramework, List[List[str]]] = {
     TestFramework.GRADLE: [
         list(ALLOWED_COMMANDS[TestFramework.GRADLE]),
         ["gradle", "test"],
+    ],
+    TestFramework.GO_TEST: [
+        list(ALLOWED_COMMANDS[TestFramework.GO_TEST]),
+        ["go", "test", "./..."],
+    ],
+    TestFramework.DOTNET_TEST: [
+        list(ALLOWED_COMMANDS[TestFramework.DOTNET_TEST]),
+        ["dotnet", "test"],
+    ],
+    TestFramework.PHPUNIT: [
+        list(ALLOWED_COMMANDS[TestFramework.PHPUNIT]),
+        ["php", "artisan", "test"],
     ],
 }
 
@@ -521,6 +538,7 @@ class SandboxManager:
         timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
         allowed_workspace_root: Optional[Path] = None,
         execution_id: Optional[str] = None,
+        working_subdir: Optional[str] = None,
     ) -> SandboxResult:
         """Run *command* inside a Docker container with strict security constraints.
 
@@ -564,6 +582,26 @@ class SandboxManager:
         # 3. Validate workspace path
         workspace_resolved = self.validate_workspace_path(workspace_path, allowed_root=allowed_workspace_root)
         workspace_abs = str(workspace_resolved)
+
+        container_working_dir = "/workspace"
+        if working_subdir and working_subdir.strip() not in ("", "."):
+            sub = working_subdir.strip().replace("\\", "/")
+            if sub.startswith("/") or ".." in sub.split("/") or "\x00" in sub:
+                raise SandboxUnavailableError(
+                    f"Security violation: unsafe working_subdir '{working_subdir}'."
+                )
+            target_sub = workspace_resolved / sub
+            if not target_sub.exists() or not target_sub.is_dir() or is_symlink_or_reparse_point(target_sub):
+                raise SandboxUnavailableError(
+                    f"Security violation: invalid working_subdir '{working_subdir}' inside workspace."
+                )
+            try:
+                target_sub.resolve().relative_to(workspace_resolved)
+            except ValueError as exc:
+                raise SandboxUnavailableError(
+                    f"Security violation: working_subdir '{working_subdir}' escapes workspace."
+                ) from exc
+            container_working_dir = f"/workspace/{sub.strip('/')}"
 
         # 4. Validate command strictly against allowlist
         validated_command = self.validate_command(command, framework=framework)
@@ -655,7 +693,7 @@ class SandboxManager:
                         "mode": "ro",
                     }
                 },
-                "working_dir": "/workspace",
+                "working_dir": container_working_dir,
                 # Writable tmpfs mounts with sticky-bit and nosuid/nodev hardening
                 "tmpfs": {
                     "/tmp": "size=64m,exec,nosuid,nodev,mode=1777",

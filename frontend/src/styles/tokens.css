@@ -4,17 +4,25 @@
  */
 
 :root {
+  color-scheme: light;
+
   /* Light Theme Color Tokens */
   --color-bg: #F7F5F1;
   --color-bg-secondary: #EFECE6;
   --color-surface: #FFFFFF;
   --color-surface-elevated: #FAF8F5;
 
-  --color-text-primary: #292A26;
-  --color-text-secondary: #77746D;
-  --color-text-muted: #969087;
+  --color-input: #FFFFFF;
+  --color-input-border: #E2E2E2;
+  --color-dropdown: #FFFFFF;
+  --color-hover: #F1F2F4;
+  --color-placeholder: #737373;
 
-  --color-border: #E6E1D9;
+  --color-text-primary: #252525;
+  --color-text-secondary: #6E6A63;
+  --color-text-muted: #737373;
+
+  --color-border: #E2E2E2;
 
   --color-accent: #B96F55;
   --color-accent-hover: #A65F48;
@@ -46,11 +54,19 @@
 }
 
 .dark {
+  color-scheme: dark;
+
   /* Dark Theme Color Tokens */
   --color-bg: #242522;
   --color-bg-secondary: #2D2E2A;
   --color-surface: #343530;
   --color-surface-elevated: #3B3B35;
+
+  --color-input: #2D2E2A;
+  --color-input-border: #45453F;
+  --color-dropdown: #343530;
+  --color-hover: #3B3B35;
+  --color-placeholder: #918C82;
 
   --color-text-primary: #F1EDE6;
   --color-text-secondary: #B8B2A8;

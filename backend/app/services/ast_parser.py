@@ -8,6 +8,7 @@ parameters, docstrings, and import statements without executing source code.
 import ast
 import hashlib
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -433,26 +434,46 @@ class ASTParser:
                 content_bytes=content_bytes,
             )
 
-        # For non-Python source files (JS, TS, HTML, CSS, JSON, etc.), index metadata
-        line_count = len(source_code.splitlines())
-        file_hash = self.compute_file_hash(content_bytes)
-
+        # For structured non-Python source languages (JS/TS/Vue, Go, Java/Kotlin, C#, PHP), run extensible extractors
         language_map = {
             ".js": "JavaScript",
             ".jsx": "JavaScript",
+            ".mjs": "JavaScript",
+            ".cjs": "JavaScript",
             ".ts": "TypeScript",
             ".tsx": "TypeScript",
+            ".vue": "Vue",
+            ".svelte": "Svelte",
             ".html": "HTML",
             ".css": "CSS",
+            ".scss": "CSS",
             ".json": "JSON",
             ".md": "Markdown",
             ".yaml": "YAML",
             ".yml": "YAML",
+            ".xml": "XML",
             ".java": "Java",
+            ".kt": "Kotlin",
             ".go": "Go",
             ".rs": "Rust",
+            ".cs": "C#",
+            ".php": "PHP",
+            ".rb": "Ruby",
         }
         lang = language_map.get(ext, "Plain Text")
+        line_count = len(source_code.splitlines())
+        file_hash = self.compute_file_hash(content_bytes)
+
+        if ext in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue"}:
+            return self._parse_js_ts_source(source_code, rel_path, lang, file_size, line_count, file_hash)
+        if ext == ".go":
+            return self._parse_go_source(source_code, rel_path, file_size, line_count, file_hash)
+        if ext in {".java", ".kt"}:
+            return self._parse_jvm_source(source_code, rel_path, lang, file_size, line_count, file_hash)
+        if ext == ".cs":
+            return self._parse_csharp_source(source_code, rel_path, file_size, line_count, file_hash)
+        if ext == ".php":
+            return self._parse_php_source(source_code, rel_path, file_size, line_count, file_hash)
 
         return FileIndexResponse(
             file_path=rel_path,
@@ -461,5 +482,247 @@ class ASTParser:
             line_count=line_count,
             file_hash=file_hash,
             parsing_status="unsupported",
-            parsing_error="Non-Python file: indexed metadata without AST syntax extraction.",
+            parsing_error="Config/markup/text file: indexed metadata without AST syntax extraction.",
+        )
+
+    @staticmethod
+    def _line_number_at(text: str, pos: int) -> int:
+        return text.count("\n", 0, pos) + 1
+
+    def _parse_js_ts_source(
+        self,
+        source_code: str,
+        relative_path: str,
+        language: str,
+        file_size: int,
+        line_count: int,
+        file_hash: str,
+    ) -> FileIndexResponse:
+        functions: List[FunctionInfo] = []
+        classes: List[ClassInfo] = []
+        imports: List[ImportInfo] = []
+        symbols: List[str] = []
+
+        for m in re.finditer(r"import\s+(?:(?P<names>[^;'\"]+)\s+from\s+)?['\"](?P<src>[^'\"]+)['\"]", source_code):
+            ln = self._line_number_at(source_code, m.start())
+            src = m.group("src")
+            imports.append(ImportInfo(source=src, imported_names=[src], is_from_import=True, line_number=ln, raw_statement=m.group(0).strip()))
+
+        for m in re.finditer(r"require\(\s*['\"](?P<src>[^'\"]+)['\"]\s*\)", source_code):
+            ln = self._line_number_at(source_code, m.start())
+            src = m.group("src")
+            imports.append(ImportInfo(source=src, imported_names=[src], is_from_import=False, line_number=ln, raw_statement=m.group(0).strip()))
+
+        seen_fn: set = set()
+        for pat in (
+            r"(?:export\s+(?:default\s+)?)?(?P<async>async\s+)?function\s+(?P<name>[A-Za-z_$][\w$]*)\s*\(",
+            r"(?:export\s+)?(?:const|let)\s+(?P<name>[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?P<async>async\s+)?\(",
+        ):
+            for m in re.finditer(pat, source_code):
+                name = m.group("name")
+                if name in seen_fn:
+                    continue
+                seen_fn.add(name)
+                ln = self._line_number_at(source_code, m.start())
+                is_async = bool(m.groupdict().get("async"))
+                functions.append(FunctionInfo(name=name, start_line=ln, end_line=ln, is_async=is_async))
+                symbols.append(name)
+
+        for m in re.finditer(r"(?:export\s+(?:default\s+)?)?class\s+(?P<name>[A-Za-z_$][\w$]*)(?:\s+extends\s+(?P<base>[A-Za-z_$][\w$.]*))?", source_code):
+            cname = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            bases = [m.group("base")] if m.group("base") else []
+            classes.append(ClassInfo(name=cname, base_classes=bases, start_line=ln, end_line=ln))
+            symbols.append(cname)
+
+        return FileIndexResponse(
+            file_path=relative_path,
+            language=language,
+            size_bytes=file_size,
+            line_count=line_count,
+            file_hash=file_hash,
+            functions=functions,
+            classes=classes,
+            imports=imports,
+            symbols=sorted(set(symbols)),
+            parsing_status="success" if source_code.strip() else "empty",
+        )
+
+    def _parse_go_source(
+        self,
+        source_code: str,
+        relative_path: str,
+        file_size: int,
+        line_count: int,
+        file_hash: str,
+    ) -> FileIndexResponse:
+        functions: List[FunctionInfo] = []
+        classes: List[ClassInfo] = []
+        imports: List[ImportInfo] = []
+        symbols: List[str] = []
+
+        for m in re.finditer(r'import\s+(?:\(\s*([^)]+)\s*\)|"([^"]+)")', source_code, re.DOTALL):
+            ln = self._line_number_at(source_code, m.start())
+            if m.group(2):
+                imports.append(ImportInfo(source=m.group(2), imported_names=[m.group(2)], is_from_import=False, line_number=ln, raw_statement=m.group(0).strip()))
+            elif m.group(1):
+                for pkg_m in re.finditer(r'"([^"]+)"', m.group(1)):
+                    pkg = pkg_m.group(1)
+                    imports.append(ImportInfo(source=pkg, imported_names=[pkg], is_from_import=False, line_number=ln, raw_statement=f'import "{pkg}"'))
+
+        for m in re.finditer(r"func\s+(?:\([^)]+\)\s*)?(?P<name>[A-Za-z_]\w*)\s*\(", source_code):
+            name = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            functions.append(FunctionInfo(name=name, start_line=ln, end_line=ln))
+            symbols.append(name)
+
+        for m in re.finditer(r"type\s+(?P<name>[A-Za-z_]\w*)\s+(?:struct|interface)\b", source_code):
+            cname = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            classes.append(ClassInfo(name=cname, start_line=ln, end_line=ln))
+            symbols.append(cname)
+
+        return FileIndexResponse(
+            file_path=relative_path,
+            language="Go",
+            size_bytes=file_size,
+            line_count=line_count,
+            file_hash=file_hash,
+            functions=functions,
+            classes=classes,
+            imports=imports,
+            symbols=sorted(set(symbols)),
+            parsing_status="success" if source_code.strip() else "empty",
+        )
+
+    def _parse_jvm_source(
+        self,
+        source_code: str,
+        relative_path: str,
+        language: str,
+        file_size: int,
+        line_count: int,
+        file_hash: str,
+    ) -> FileIndexResponse:
+        functions: List[FunctionInfo] = []
+        classes: List[ClassInfo] = []
+        imports: List[ImportInfo] = []
+        symbols: List[str] = []
+
+        for m in re.finditer(r"import\s+(?:static\s+)?(?P<pkg>[A-Za-z0-9_.*]+)\s*;?", source_code):
+            ln = self._line_number_at(source_code, m.start())
+            pkg = m.group("pkg")
+            imports.append(ImportInfo(source=pkg, imported_names=[pkg.split(".")[-1]], is_from_import=True, line_number=ln, raw_statement=m.group(0).strip()))
+
+        for m in re.finditer(r"\b(?:class|interface|record|enum)\s+(?P<name>[A-Za-z_]\w*)", source_code):
+            cname = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            classes.append(ClassInfo(name=cname, start_line=ln, end_line=ln))
+            symbols.append(cname)
+
+        for m in re.finditer(r"\b(?:public|private|protected)\s+(?:static\s+)?[\w<>\[\], ?]+\s+(?P<name>[a-zA-Z_]\w*)\s*\(", source_code):
+            name = m.group("name")
+            if name in {"if", "for", "while", "switch", "catch"}:
+                continue
+            ln = self._line_number_at(source_code, m.start())
+            functions.append(FunctionInfo(name=name, start_line=ln, end_line=ln))
+            symbols.append(name)
+
+        return FileIndexResponse(
+            file_path=relative_path,
+            language=language,
+            size_bytes=file_size,
+            line_count=line_count,
+            file_hash=file_hash,
+            functions=functions,
+            classes=classes,
+            imports=imports,
+            symbols=sorted(set(symbols)),
+            parsing_status="success" if source_code.strip() else "empty",
+        )
+
+    def _parse_csharp_source(
+        self,
+        source_code: str,
+        relative_path: str,
+        file_size: int,
+        line_count: int,
+        file_hash: str,
+    ) -> FileIndexResponse:
+        functions: List[FunctionInfo] = []
+        classes: List[ClassInfo] = []
+        imports: List[ImportInfo] = []
+        symbols: List[str] = []
+
+        for m in re.finditer(r"^\s*using\s+(?P<ns>[A-Za-z0-9_.]+)\s*;", source_code, re.MULTILINE):
+            ln = self._line_number_at(source_code, m.start())
+            ns = m.group("ns")
+            imports.append(ImportInfo(source=ns, imported_names=[ns.split(".")[-1]], is_from_import=True, line_number=ln, raw_statement=m.group(0).strip()))
+
+        for m in re.finditer(r"\b(?:class|interface|record)\s+(?P<name>[A-Za-z_]\w*)", source_code):
+            cname = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            classes.append(ClassInfo(name=cname, start_line=ln, end_line=ln))
+            symbols.append(cname)
+
+        for m in re.finditer(r"\b(?:public|private|protected|internal)\s+(?:async\s+)?[\w<>\[\], ?]+\s+(?P<name>[A-Za-z_]\w*)\s*\(", source_code):
+            name = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            functions.append(FunctionInfo(name=name, start_line=ln, end_line=ln, is_async="async" in m.group(0)))
+            symbols.append(name)
+
+        return FileIndexResponse(
+            file_path=relative_path,
+            language="C#",
+            size_bytes=file_size,
+            line_count=line_count,
+            file_hash=file_hash,
+            functions=functions,
+            classes=classes,
+            imports=imports,
+            symbols=sorted(set(symbols)),
+            parsing_status="success" if source_code.strip() else "empty",
+        )
+
+    def _parse_php_source(
+        self,
+        source_code: str,
+        relative_path: str,
+        file_size: int,
+        line_count: int,
+        file_hash: str,
+    ) -> FileIndexResponse:
+        functions: List[FunctionInfo] = []
+        classes: List[ClassInfo] = []
+        imports: List[ImportInfo] = []
+        symbols: List[str] = []
+
+        for m in re.finditer(r"^\s*use\s+(?P<ns>[A-Za-z0-9_\\]+)\s*;", source_code, re.MULTILINE):
+            ln = self._line_number_at(source_code, m.start())
+            ns = m.group("ns")
+            imports.append(ImportInfo(source=ns, imported_names=[ns.split("\\")[-1]], is_from_import=True, line_number=ln, raw_statement=m.group(0).strip()))
+
+        for m in re.finditer(r"\bclass\s+(?P<name>[A-Za-z_]\w*)", source_code):
+            cname = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            classes.append(ClassInfo(name=cname, start_line=ln, end_line=ln))
+            symbols.append(cname)
+
+        for m in re.finditer(r"\bfunction\s+(?P<name>[A-Za-z_]\w*)\s*\(", source_code):
+            name = m.group("name")
+            ln = self._line_number_at(source_code, m.start())
+            functions.append(FunctionInfo(name=name, start_line=ln, end_line=ln))
+            symbols.append(name)
+
+        return FileIndexResponse(
+            file_path=relative_path,
+            language="PHP",
+            size_bytes=file_size,
+            line_count=line_count,
+            file_hash=file_hash,
+            functions=functions,
+            classes=classes,
+            imports=imports,
+            symbols=sorted(set(symbols)),
+            parsing_status="success" if source_code.strip() else "empty",
         )

@@ -156,12 +156,16 @@ class ResultAnalyzer:
 
         parsers = {
             TestFramework.PYTEST: self._parse_pytest,
+            TestFramework.DJANGO: self._parse_unittest,
             TestFramework.UNITTEST: self._parse_unittest,
             TestFramework.NPM_TEST: self._parse_npm,
             TestFramework.JEST: self._parse_jest,
             TestFramework.VITEST: self._parse_vitest,
             TestFramework.MAVEN: self._parse_maven,
             TestFramework.GRADLE: self._parse_gradle,
+            TestFramework.GO_TEST: self._parse_go,
+            TestFramework.DOTNET_TEST: self._parse_dotnet,
+            TestFramework.PHPUNIT: self._parse_phpunit,
         }
 
         parser = parsers.get(framework)
@@ -222,36 +226,23 @@ class ResultAnalyzer:
     # ------------------------------------------------------------------
 
     def _parse_pytest(self, text: str, exit_code: int) -> ParsedTestResult:
-        """Parse pytest short test summary output."""
-        # Try the full summary line first (has 'passed' in it)
-        m = _PYTEST_SUMMARY_RE.search(text)
-        if m:
-            return ParsedTestResult(
-                passed=int(m.group("passed") or 0),
-                failed=int(m.group("failed") or 0),
-                errors=int(m.group("errors") or 0),
-                skipped=int(m.group("skipped") or 0),
-                is_complete=True,
-            )
+        """Parse pytest short test summary output regardless of token ordering."""
+        summary_line = ""
+        for line in reversed(text.splitlines()):
+            if re.search(r"\b\d+\s+(?:passed|failed|error(?:s)?|skipped)\b", line, re.IGNORECASE):
+                summary_line = line
+                break
 
-        # Try failed-only line (no passed count — test session broke early)
-        m = _PYTEST_FAILED_ONLY_RE.search(text)
-        if m:
+        if summary_line:
+            passed_m = re.search(r"\b(?P<n>\d+)\s+passed\b", summary_line, re.IGNORECASE)
+            failed_m = re.search(r"\b(?P<n>\d+)\s+failed\b", summary_line, re.IGNORECASE)
+            errors_m = re.search(r"\b(?P<n>\d+)\s+error(?:s)?\b", summary_line, re.IGNORECASE)
+            skipped_m = re.search(r"\b(?P<n>\d+)\s+skipped\b", summary_line, re.IGNORECASE)
             return ParsedTestResult(
-                passed=0,
-                failed=int(m.group("failed") or 0),
-                errors=int(m.group("errors") or 0),
-                skipped=int(m.group("skipped") or 0),
-                is_complete=True,
-            )
-
-        # Try error-only
-        m = _PYTEST_ERROR_ONLY_RE.search(text)
-        if m:
-            return ParsedTestResult(
-                passed=0,
-                failed=0,
-                errors=int(m.group("errors") or 0),
+                passed=int(passed_m.group("n")) if passed_m else 0,
+                failed=int(failed_m.group("n")) if failed_m else 0,
+                errors=int(errors_m.group("n")) if errors_m else 0,
+                skipped=int(skipped_m.group("n")) if skipped_m else 0,
                 is_complete=True,
             )
 
@@ -520,5 +511,58 @@ class ResultAnalyzer:
                 is_complete=True,
             )
 
+        return ParsedTestResult(is_complete=False)
+
+    def _parse_go(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse `go test -v ./...` output."""
+        passed = len(re.findall(r"^---\s+PASS:", text, re.MULTILINE))
+        failed = len(re.findall(r"^---\s+FAIL:", text, re.MULTILINE))
+        skipped = len(re.findall(r"^---\s+SKIP:", text, re.MULTILINE))
+        if passed + failed + skipped > 0:
+            return ParsedTestResult(passed=passed, failed=failed, errors=0, skipped=skipped, is_complete=True)
+        ok_pkgs = len(re.findall(r"^ok\s+\S+", text, re.MULTILINE))
+        fail_pkgs = len(re.findall(r"^FAIL\s+\S+", text, re.MULTILINE))
+        if ok_pkgs + fail_pkgs > 0:
+            return ParsedTestResult(passed=ok_pkgs, failed=fail_pkgs, errors=0, skipped=0, is_complete=True)
+        return ParsedTestResult(is_complete=False)
+
+    def _parse_dotnet(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse `dotnet test` summary output."""
+        m = re.search(
+            r"(?:Failed|Passed)!.*?\bFailed:\s*(?P<failed>\d+),\s*Passed:\s*(?P<passed>\d+),\s*Skipped:\s*(?P<skipped>\d+)",
+            text,
+            re.IGNORECASE,
+        )
+        if m:
+            return ParsedTestResult(
+                passed=int(m.group("passed")),
+                failed=int(m.group("failed")),
+                errors=0,
+                skipped=int(m.group("skipped")),
+                is_complete=True,
+            )
+        return ParsedTestResult(is_complete=False)
+
+    def _parse_phpunit(self, text: str, exit_code: int) -> ParsedTestResult:
+        """Parse PHPUnit / Artisan test output."""
+        m = re.search(
+            r"OK\s*\((?P<passed>\d+)\s+tests?",
+            text,
+            re.IGNORECASE,
+        )
+        if m:
+            return ParsedTestResult(passed=int(m.group("passed")), is_complete=True)
+        m_fail = re.search(
+            r"Tests:\s*(?P<total>\d+),\s*Assertions:\s*\d+(?:,\s*Errors:\s*(?P<errors>\d+))?(?:,\s*Failures:\s*(?P<failed>\d+))?(?:,\s*Skipped:\s*(?P<skipped>\d+))?",
+            text,
+            re.IGNORECASE,
+        )
+        if m_fail:
+            total = int(m_fail.group("total"))
+            errors = int(m_fail.group("errors") or 0)
+            failed = int(m_fail.group("failed") or 0)
+            skipped = int(m_fail.group("skipped") or 0)
+            passed = max(0, total - errors - failed - skipped)
+            return ParsedTestResult(passed=passed, failed=failed, errors=errors, skipped=skipped, is_complete=True)
         return ParsedTestResult(is_complete=False)
 

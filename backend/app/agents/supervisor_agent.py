@@ -10,7 +10,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from app.agents.code_analyst_agent import CodeAnalystAgent
 from app.agents.planning_agent import PlanningAgent
@@ -24,8 +24,11 @@ from app.schemas.planning_schema import (
     RepositoryContext,
     RequestClassification,
 )
-from app.services.code_indexer import CodeIndexer, get_code_indexer
+from app.services.code_indexer import CodeIndexer, get_code_indexer, resolve_code_indexer
 from app.services.llm_service import LLMService, get_llm_service
+from app.services.project_scaffolder import ProjectScaffolder
+from app.services.requirements_analyzer import RequirementsAnalyzer
+from app.services.workspace_registry import get_workspace_entry, update_workspace_lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +53,45 @@ class SupervisorAgent:
         self.risk_analyzer = RiskAnalyzer()
 
     def classify_request(self, request_text: str) -> RequestClassification:
-        """Classify user intent into standardized development categories."""
+        """Classify user intent into standardized development and engineering categories."""
         text = request_text.lower()
+        has_mutation_intent = any(
+            w in text
+            for w in [
+                "implement",
+                "create",
+                "add ",
+                "build",
+                "fix",
+                "modify",
+                "edit",
+                "refactor",
+                "migrate",
+                "write test",
+                "integrate",
+            ]
+        )
 
-        if any(w in text for w in ["jwt", "auth", "token", "login", "password", "session", "oauth", "security"]):
+        if not has_mutation_intent and any(
+            w in text
+            for w in ["analyze", "analyse", "inspect", "audit", "explain", "overview", "summarize", "review architecture"]
+        ):
+            req_type = "ANALYSIS"
+            summary = "Perform read-only architectural, API, security, and codebase analysis."
+            components = ["analysis", "architecture", "security"]
+        elif any(w in text for w in ["readme", "documentation", "document ", "changelog", "api docs"]):
+            req_type = "DOCUMENTATION"
+            summary = "Generate or update repository documentation and technical guides."
+            components = ["docs", "readme"]
+        elif not has_mutation_intent and any(w in text for w in ["plan ", "design ", "roadmap", "architect "]):
+            req_type = "PLANNING"
+            summary = "Produce technical design and dependency-ordered engineering plan."
+            components = ["planning", "architecture"]
+        elif not has_mutation_intent and any(w in text for w in ["validate", "verify tests", "run tests", "test suite"]):
+            req_type = "VALIDATION"
+            summary = "Execute automated test suite and evaluate quality gate."
+            components = ["testing", "validation"]
+        elif any(w in text for w in ["jwt", "auth", "token", "login", "password", "session", "oauth", "security"]):
             req_type = "AUTHENTICATION"
             summary = "Implement authentication and secure access control."
             components = ["auth", "security", "config", "api"]
@@ -85,10 +123,19 @@ class SupervisorAgent:
         )
 
     def retrieve_repository_context(self, repository_id: str) -> RepositoryContext:
-        """Gather codebase summary, symbols, and dependency graph from Day 3 indexer."""
+        """Gather codebase summary, symbols, and dependency graph from indexer and metadata."""
         code_index = self.code_indexer.get_index(repository_id)
         symbols = self.code_indexer.get_symbols(repository_id)
         dependencies = self.code_indexer.get_dependencies(repository_id)
+
+        frameworks: List[str] = []
+        meta_file = Path(self.settings.WORKSPACE_DIR) / repository_id / "devpilot_analysis.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                frameworks = list(meta.get("frameworks") or [])
+            except Exception:
+                pass
 
         # Calculate high-centrality files (files with highest incoming dependency count)
         in_degree: Dict[str, int] = {}
@@ -103,7 +150,7 @@ class SupervisorAgent:
             repository_id=repository_id,
             repository_name=code_index.repository_name,
             languages=code_index.indexed_languages,
-            frameworks=[],
+            frameworks=frameworks,
             total_files=code_index.total_files_indexed,
             indexed_files=[f.file_path for f in code_index.files],
             symbols_summary={
@@ -114,23 +161,45 @@ class SupervisorAgent:
             high_centrality_files=high_centrality_files,
         )
 
+    def analyze_requirements(
+        self,
+        repository_id: str,
+        planning_request: PlanningRequest,
+    ) -> Dict[str, Any]:
+        """Analyze requirements and compute architecture blueprint before full plan generation."""
+        request_text = planning_request.request.strip()
+        if not request_text:
+            raise ValueError("Requirements cannot be empty.")
+
+        code_index = self.code_indexer.get_index(repository_id)
+        is_empty = code_index.total_files_indexed == 0
+        analyzer = RequirementsAnalyzer()
+        profile = analyzer.analyze(
+            request_text,
+            selected_stack=getattr(planning_request, "selected_stack", None),
+            constraints=planning_request.constraints,
+        )
+        scaffolder = ProjectScaffolder()
+        scaffold = scaffolder.generate_scaffold(
+            project_name=code_index.repository_name or "new-project",
+            description=request_text,
+            project_type=profile.template_id,
+            requirements_profile=profile,
+        )
+        arch_plan = analyzer.build_architecture_plan(profile, scaffold.files)
+        return {
+            "repository_id": repository_id,
+            "is_empty_project": is_empty,
+            **profile.to_dict(),
+            "architecture_plan": arch_plan,
+        }
+
     def create_plan(
         self,
         repository_id: str,
         planning_request: PlanningRequest,
     ) -> ExecutionPlanResponse:
-        """Coordinate multi-agent planning workflow and produce a structured execution plan.
-
-        Flow:
-            User Request
-            → Supervisor (Validation & Classification)
-            → Repository Context Retrieval
-            → Code Analyst (Architectural Inspection)
-            → Planning Agent (Task Generation)
-            → Task Router (Dependency Validation & Topological Staging)
-            → Risk Analyzer (Security & Impact Assessment)
-            → Supervisor (Final Plan Synthesis & Persistence)
-        """
+        """Coordinate multi-agent planning workflow and produce a structured execution plan."""
         request_text = planning_request.request.strip()
         if not request_text:
             raise ValueError("Planning request cannot be empty.")
@@ -144,7 +213,50 @@ class SupervisorAgent:
         symbols = self.code_indexer.get_symbols(repository_id)
         dependencies = self.code_indexer.get_dependencies(repository_id)
 
-        # 3. Code Analyst Agent: inspect existing codebase
+        # 2b. Check whether this is an empty greenfield local project
+        reg_entry = get_workspace_entry(self.settings, repository_id)
+        is_empty_project = code_index.total_files_indexed == 0 or (
+            reg_entry is not None and reg_entry.get("project_mode") == "empty_project"
+        )
+        req_profile_dict: Optional[Dict[str, Any]] = None
+        arch_plan_dict: Optional[Dict[str, Any]] = None
+        clarifications: List[str] = []
+
+        if is_empty_project and (
+            code_index.total_files_indexed == 0
+            and classification.request_type not in {"ANALYSIS", "VALIDATION"}
+        ):
+            analyzer = RequirementsAnalyzer()
+            eff_req = request_text
+            if getattr(planning_request, "clarification_answers", None):
+                ans_str = "; ".join(f"{k}: {v}" for k, v in planning_request.clarification_answers.items() if v)
+                if ans_str:
+                    eff_req = f"{request_text}. Additional preferences: {ans_str}"
+            profile = analyzer.analyze(
+                eff_req,
+                selected_stack=getattr(planning_request, "selected_stack", None),
+                constraints=planning_request.constraints,
+            )
+            clarifications = list(profile.clarification_questions)
+            scaffolder = ProjectScaffolder()
+            scaffold = scaffolder.generate_scaffold(
+                project_name=repo_context.repository_name or "new-project",
+                description=eff_req,
+                project_type=profile.template_id,
+                requirements_profile=profile,
+            )
+            req_profile_dict = profile.to_dict()
+            arch_plan_dict = analyzer.build_architecture_plan(profile, scaffold.files)
+            try:
+                update_workspace_lifecycle(
+                    self.settings,
+                    repository_id,
+                    lifecycle_state="REQUIREMENTS_ANALYZED",
+                )
+            except Exception:
+                pass
+
+        # 3. Code Analyst Agent: inspect existing codebase (or greenfield baseline)
         analysis_result = self.code_analyst.analyze(
             user_request=request_text,
             repo_context=repo_context,
@@ -153,12 +265,15 @@ class SupervisorAgent:
             dependencies=dependencies,
         )
 
-        # 4. Planning Agent: formulate discrete tasks
+        # 4. Planning Agent: formulate discrete tasks matching request classification / greenfield architecture
         raw_tasks = self.planning_agent.generate_plan(
             user_request=request_text,
             constraints=planning_request.constraints,
             repo_context=repo_context,
             analysis_result=analysis_result,
+            request_type=classification.request_type,
+            architecture_plan=arch_plan_dict,
+            requirements_profile=req_profile_dict,
         )
 
         # 5. Task Router: validate dependencies and compute topological stages
@@ -187,6 +302,9 @@ class SupervisorAgent:
             risk_assessment=risk_assessment,
             approval_status="PENDING_APPROVAL",
             created_at=created_timestamp,
+            requirements_profile=req_profile_dict,
+            architecture_plan=arch_plan_dict,
+            clarification_questions=clarifications,
         )
 
         # Persist plan in repository workspace
@@ -256,10 +374,22 @@ class SupervisorAgent:
 _supervisor_agent_instance: Optional[SupervisorAgent] = None
 
 
+def resolve_supervisor_agent(settings: Settings) -> SupervisorAgent:
+    """Return a SupervisorAgent bound cleanly to *settings*."""
+    global _supervisor_agent_instance
+    if (
+        _supervisor_agent_instance is None
+        or Path(_supervisor_agent_instance.settings.WORKSPACE_DIR).resolve()
+        != Path(settings.WORKSPACE_DIR).resolve()
+    ):
+        _supervisor_agent_instance = SupervisorAgent(
+            settings=settings,
+            code_indexer=resolve_code_indexer(settings),
+        )
+    return _supervisor_agent_instance
+
+
 def get_supervisor_agent() -> SupervisorAgent:
     """FastAPI dependency provider for SupervisorAgent."""
-    global _supervisor_agent_instance
-    if _supervisor_agent_instance is None:
-        _supervisor_agent_instance = SupervisorAgent()
-    return _supervisor_agent_instance
+    return resolve_supervisor_agent(get_settings())
 
